@@ -1,0 +1,182 @@
+"""Serves large audiobook files to the watch as per-chapter files."""
+
+import asyncio
+import functools
+import hashlib
+import logging
+import time
+
+from fastapi import HTTPException
+
+import audiobookshelf.redused_api as abs_api
+from audiobookshelf import chapter_split
+from audiobookshelf.split_cache import SplitCache, TrackedFileResponse, safe_name
+from audiobookshelf.split_config import SplitConfig
+
+logger = logging.getLogger(__name__)
+
+# How long a token's access to a book (and its download permission) is trusted
+# without asking Audiobookshelf again. Saves ~2 requests per chapter.
+_AUTH_TTL_SEC = 300
+_MEDIA_TYPES = {".m4a": "audio/mp4", ".mp3": "audio/mpeg"}
+
+
+class _TtlCache:
+    def __init__(self, ttl):
+        self.ttl = ttl
+        self._values = {}
+
+    def get(self, key):
+        value = self._values.get(key)
+        if value is None:
+            return None
+        expires, data = value
+        if expires < time.monotonic():
+            del self._values[key]
+            return None
+        return data
+
+    def set(self, key, data):
+        now = time.monotonic()
+        if len(self._values) > 1000:
+            self._values = {k: v for k, v in self._values.items() if v[0] >= now}
+        self._values[key] = (now + self.ttl, data)
+
+
+def _token_key(token):
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _entry_json(entry):
+    result = {"filename": entry.filename, "duration": entry.duration, "id": entry.id}
+    if entry.is_segment:
+        # Tells the watch to download this file from the proxy instead of ABS
+        result["source"] = "proxy"
+    return result
+
+
+class SplitService:
+    def __init__(self, cfg=None):
+        self.cfg = cfg if cfg is not None else SplitConfig.from_env()
+        self.cache = SplitCache(self.cfg)
+        self._items = _TtlCache(_AUTH_TTL_SEC)
+        self._users = _TtlCache(_AUTH_TTL_SEC)
+        self._purge_task = None
+
+    def should_split(self, requested):
+        return self.cfg.enabled and (bool(requested) or self.cfg.always)
+
+    # *************************************************************************
+    async def start(self):
+        if not self.cfg.enabled:
+            return
+        await asyncio.to_thread(self.cache.cleanup_partial_files)
+        self._purge_task = asyncio.create_task(self.cache.purge_loop())
+        logger.info(
+            f"Splitting of large files is enabled. Cache: {self.cfg.cache_dir}, "
+            f"kept for {self.cfg.cache_window_min:g} min after a sync starts"
+        )
+
+    async def stop(self):
+        if self._purge_task is not None:
+            self._purge_task.cancel()
+            await asyncio.gather(self._purge_task, return_exceptions=True)
+            self._purge_task = None
+        await self.cache.stop()
+
+    # *************************************************************************
+    async def get_item(self, server, book_id, token):
+        key = (_token_key(token), book_id)
+        item = self._items.get(key)
+        if item is None:
+            item = await abs_api.fetch_item_json(server, book_id, token)
+            self._items.set(key, item)
+        return item
+
+    async def can_download(self, server, token):
+        key = _token_key(token)
+        user = self._users.get(key)
+        if user is None:
+            user = await abs_api.fetch_me_json(server, token)
+            self._users.set(key, user)
+        permissions = user.get("permissions") if isinstance(user, dict) else None
+        return isinstance(permissions, dict) and bool(permissions.get("download"))
+
+    # *************************************************************************
+    async def get_book(self, server, book_id, token, skip=0, limit=0, split=True):
+        """Same answer as redused_api.get_book, with large files replaced by segments."""
+        item = await self.get_item(server, book_id, token)
+        layout = chapter_split.build_layout(item, self.cfg, split=split)
+
+        if chapter_split.has_segments(layout):
+            safe_name(book_id)
+            self.cache.open_window(book_id)
+            # Start cutting right away: the watch fetches covers, other books
+            # and progress before it asks for the first chapter.
+            if skip == 0 and await self._can_download_quietly(server, token):
+                self.cache.schedule_prepare(
+                    abs_api.sanitze_server_name(server), book_id, item, layout, token
+                )
+
+        page = layout[skip:] if limit <= 0 else layout[skip : skip + limit]
+        result = abs_api.get_book_info(item)
+        result["total"] = len(layout)
+        result["skip"] = skip
+        result["limit"] = limit
+        result["files"] = [_entry_json(entry) for entry in page]
+        return result
+
+    async def _can_download_quietly(self, server, token):
+        try:
+            return await self.can_download(server, token)
+        except HTTPException as e:
+            logger.warning(f"Unable to check download permission: {e.detail}")
+            return False
+
+    # *************************************************************************
+    async def serve_segment(self, server, book_id, file_id, token):
+        if not self.cfg.enabled:
+            raise HTTPException(
+                status_code=404, detail="Splitting is disabled on this proxy"
+            )
+        safe_name(book_id)
+        parsed = chapter_split.parse_segment_id(file_id)
+        if parsed is None:
+            raise HTTPException(status_code=400, detail="Invalid file id")
+
+        # The token must be able to see the book and to download from ABS
+        item = await self.get_item(server, book_id, token)
+        if not await self.can_download(server, token):
+            raise HTTPException(
+                status_code=403, detail="The user is not allowed to download"
+            )
+
+        layout = chapter_split.build_layout(item, self.cfg)
+        entry = chapter_split.find_entry(layout, file_id)
+        if entry is None:
+            entry = chapter_split.make_segment_entry(item, *parsed)
+            if entry is None:
+                raise HTTPException(status_code=404, detail="Segment not found")
+
+        server_url = abs_api.sanitze_server_name(server)
+        self.cache.open_window(book_id)
+        if chapter_split.has_segments(layout):
+            self.cache.schedule_prepare(server_url, book_id, item, layout, token)
+
+        self.cache.enter(book_id)
+        try:
+            path = await self.cache.ensure_segment(
+                server_url, book_id, item, entry, token
+            )
+        except BaseException:
+            await self.cache.leave(book_id)
+            raise
+        return TrackedFileResponse(
+            path,
+            media_type=_MEDIA_TYPES[entry.ext],
+            filename=entry.filename,
+            on_finish=functools.partial(self.cache.leave, book_id),
+        )
+
+
+split_service = SplitService()

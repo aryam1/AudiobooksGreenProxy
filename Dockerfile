@@ -2,6 +2,12 @@ FROM python:3.12-slim
 
 WORKDIR /app
 
+# ffmpeg режет большие файлы на главы (SPLIT_ENABLED)
+# ffmpeg cuts large files into chapters (SPLIT_ENABLED)
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ffmpeg && \
+    rm -rf /var/lib/apt/lists/*
+
 # Установка зависимостей (используем кэш BuildKit для pip)
 COPY requirements.txt .
 RUN pip install --no-cache-dir --upgrade pip && \

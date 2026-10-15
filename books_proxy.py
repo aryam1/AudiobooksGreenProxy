@@ -1,6 +1,7 @@
 import asyncio
 import uvicorn
-from fastapi import FastAPI, Header, Query
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, Header, HTTPException, Query
 from typing import Optional
 import os
 import logging
@@ -51,11 +52,22 @@ else:
     client = tg_bot.FakeClient()
 
 
+import audiobookshelf.redused_api as abs
+import audiobookshelf.split_service as split_api
+
+
+@asynccontextmanager
+async def lifespan(app):
+    await split_api.split_service.start()
+    yield
+    await split_api.split_service.stop()
+
+
 show_swagger_str = os.getenv("SHOW_SWAGGER", default="0")
 if show_swagger_str.lower() in ["true", "1", "yes"]:
-    app = FastAPI()
+    app = FastAPI(lifespan=lifespan)
 else:
-    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
 ###############################################################################
 #
@@ -67,7 +79,11 @@ else:
 # =============================================================================
 # Audiobookshelf
 
-import audiobookshelf.redused_api as abs
+
+def require_token(token):
+    if not token:
+        raise HTTPException(status_code=401, detail="Authorization header required")
+    return abs.clear_token(token)
 
 
 # *****************************************************************************
@@ -112,13 +128,37 @@ async def audiobookshelf_book(
     book_id: str,
     skip: int = 0,
     limit: int = 0,
+    split: int = Query(
+        0, description="1 - return large files as separate chapters (if enabled)"
+    ),
     token: Optional[str] = Header(
         None,
         alias="Authorization",
         description="Header Authorization: Bearer your_token_here",
     ),
 ):
+    if split_api.split_service.should_split(split):
+        return await split_api.split_service.get_book(
+            server, book_id, require_token(token), skip, limit
+        )
     return await abs.get_book(server, book_id, abs.clear_token(token), skip, limit)
+
+
+# *****************************************************************************
+@app.get("/audiobookshelf/split_file")
+async def audiobookshelf_split_file(
+    server: str,
+    book_id: str,
+    file_id: str,
+    token: Optional[str] = Header(
+        None,
+        alias="Authorization",
+        description="Header Authorization: Bearer your_token_here",
+    ),
+):
+    return await split_api.split_service.serve_segment(
+        server, book_id, file_id, require_token(token)
+    )
 
 
 # *****************************************************************************

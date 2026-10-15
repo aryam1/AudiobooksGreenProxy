@@ -8,6 +8,8 @@ services:
     volumes:
       # Здесь будут храниться данные
       - ./data:/app/data
+      # Optional, for ABS_LIBRARY_PATH_MAP: the Audiobookshelf library, read-only
+      # - /path/to/audiobooks:/abs-library:ro
      
     #Если телеграм бот будет использовать прокси, который запущен
     #на хосте, на котором крутится docker, нужно определить хосте
@@ -49,4 +51,37 @@ services:
       # the container's volume
       # - SSL_CERT_FILE=/app/data/fullchain.pem
       # - SSL_PRIVATE_KEY_FILE=/app/data/privkey.pem
+
+      # *****************************************************************************
+      # Optional. Splitting of large files into chapters.
+      # The watch downloads a big single-file book (e.g. one .m4b) as one file per
+      # chapter: faster seeking and more reliable downloads. Progress sync with
+      # Audiobookshelf keeps working. Files are cut without re-encoding.
+      # Requires "Split large files" in the watch app and YOUR OWN proxy.
+      # Off by default.
+      # - SPLIT_ENABLED=true
+      # Split even if the watch app didn't ask for it
+      # - SPLIT_ALWAYS=false
+      # A file is split if it is at least this big OR this long
+      # - SPLIT_MIN_FILE_MB=100
+      # - SPLIT_MIN_DURATION_MIN=90
+      # Chapters shorter than this are merged into a neighbour
+      # - SPLIT_MIN_SEGMENT_SEC=60
+      # Chapters longer than this are cut into parts (0 - never)
+      # - SPLIT_MAX_SEGMENT_MIN=0
+      # Files without chapters are cut into parts of this length (0 - leave whole)
+      # - SPLIT_FALLBACK_SEGMENT_MIN=30
+      # Maximum number of files per book on the watch
+      # - SPLIT_MAX_SEGMENTS=80
+      # Cut files are deleted this many minutes after a sync started
+      # - SPLIT_CACHE_WINDOW_MIN=60
+      # Hard limit of the cache size
+      # - SPLIT_CACHE_MAX_GB=20
+      # - SPLIT_CACHE_DIR=/app/data/split_cache
+      # - SPLIT_FFMPEG_CONCURRENCY=2
+      # If the proxy runs next to Audiobookshelf, it can read the library
+      # directly instead of downloading each source file. Mount the library
+      # read-only (see volumes) and map the path Audiobookshelf uses to the
+      # path inside this container:
+      # - ABS_LIBRARY_PATH_MAP=/audiobooks:/abs-library
     restart: unless-stopped

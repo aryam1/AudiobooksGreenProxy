@@ -150,44 +150,18 @@ async def get_playlist(server, playlist_id, token):
     return result
 
 
-async def get_book(server, book_id, token, skip=0, limit=0):
-    result = {}
-    url = f"{sanitze_server_name(server)}/api/items/{book_id}"
+async def get_json(url, token, action):
     headers = {"Authorization": f"Bearer {token}"}
     async with aiohttp.ClientSession() as session:
         try:
             async with session.get(url, headers=headers) as resp:
                 if resp.ok:
-                    resp_book = await resp.json()
-                    result = get_book_info(resp_book)
-
-                    files_list_on_server = resp_book["media"]["audioFiles"]
-                    result["total"] = len(files_list_on_server)
-                    result["skip"] = skip
-                    result["limit"] = limit
-                    files = []
-                    counter = 0
-                    added = 0
-                    for file in files_list_on_server:
-                        if counter >= skip and (
-                            limit == 0 or (limit > 0 and added < limit)
-                        ):
-                            added += 1
-                            files.append(
-                                {
-                                    "filename": file["metadata"]["filename"],
-                                    "duration": file["duration"],
-                                    "id": file["ino"],
-                                }
-                            )
-                        counter += 1
-                    result["files"] = files
-                else:
-                    resp_content_b = await resp.content.read()
-                    raise HTTPException(
-                        status_code=resp.status,
-                        detail=resp_content_b.decode("utf-8"),
-                    )
+                    return await resp.json()
+                resp_content_b = await resp.content.read()
+                raise HTTPException(
+                    status_code=resp.status,
+                    detail=resp_content_b.decode("utf-8"),
+                )
         except aiohttp.ClientConnectorError as e:
             raise HTTPException(
                 status_code=500,
@@ -198,8 +172,51 @@ async def get_book(server, book_id, token, skip=0, limit=0):
         except Exception as e:
             raise HTTPException(
                 status_code=500,
-                detail=f"An unexpected error occurred while fetching book details: {e}",
+                detail=f"An unexpected error occurred while {action}: {e}",
             )
+
+
+async def fetch_item_json(server, book_id, token):
+    url = f"{sanitze_server_name(server)}/api/items/{book_id}"
+    return await get_json(url, token, "fetching book details")
+
+
+async def fetch_me_json(server, token):
+    url = f"{sanitze_server_name(server)}/api/me"
+    return await get_json(url, token, "fetching user details")
+
+
+async def get_book(server, book_id, token, skip=0, limit=0):
+    resp_book = await fetch_item_json(server, book_id, token)
+    try:
+        result = get_book_info(resp_book)
+
+        files_list_on_server = resp_book["media"]["audioFiles"]
+        result["total"] = len(files_list_on_server)
+        result["skip"] = skip
+        result["limit"] = limit
+        files = []
+        counter = 0
+        added = 0
+        for file in files_list_on_server:
+            if counter >= skip and (limit == 0 or (limit > 0 and added < limit)):
+                added += 1
+                files.append(
+                    {
+                        "filename": file["metadata"]["filename"],
+                        "duration": file["duration"],
+                        "id": file["ino"],
+                    }
+                )
+            counter += 1
+        result["files"] = files
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(
+            status_code=500,
+            detail=f"An unexpected error occurred while fetching book details: {e}",
+        )
 
     return result
 
