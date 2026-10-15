@@ -68,7 +68,8 @@ class SplitConfig:
     def from_env(cls):
         cfg = cls(
             enabled=_env_bool("SPLIT_ENABLED", cls.enabled),
-            always=_env_bool("SPLIT_ALWAYS", cls.always),
+            # The store app never sends split=1, so the passthrough implies it
+            always=_env_bool("SPLIT_ALWAYS", _env_bool("ABS_PASSTHROUGH", cls.always)),
             min_file_mb=_env_float("SPLIT_MIN_FILE_MB", cls.min_file_mb),
             min_duration_min=_env_float(
                 "SPLIT_MIN_DURATION_MIN", cls.min_duration_min

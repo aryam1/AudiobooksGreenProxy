@@ -54,13 +54,16 @@ else:
 
 import audiobookshelf.redused_api as abs
 import audiobookshelf.split_service as split_api
+import audiobookshelf.passthrough as passthrough
 
 
 @asynccontextmanager
 async def lifespan(app):
+    await passthrough.start()
     await split_api.split_service.start()
     yield
     await split_api.split_service.stop()
+    await passthrough.stop()
 
 
 show_swagger_str = os.getenv("SHOW_SWAGGER", default="0")
@@ -184,6 +187,11 @@ async def akniga_set_progress(
 @app.get("/")
 async def root():
     return {"message": "OK"}
+
+
+# *****************************************************************************
+# Audiobookshelf passthrough (ABS_PASSTHROUGH=true), registered last
+app.include_router(passthrough.router)
 
 
 ###############################################################################

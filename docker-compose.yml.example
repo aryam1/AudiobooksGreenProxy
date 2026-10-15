@@ -84,4 +84,14 @@ services:
       # read-only (see volumes) and map the path Audiobookshelf uses to the
       # path inside this container:
       # - ABS_LIBRARY_PATH_MAP=/audiobooks:/abs-library
+
+      # *****************************************************************************
+      # Optional. Audiobookshelf passthrough: chapter splitting for the watch app
+      # from the Connect IQ store (no "Split large files" option needed).
+      # Set the app's "Server" setting to the address of THIS proxy. The proxy
+      # forwards only the requests the watch app makes to SERVER_ENDPOINT and
+      # serves large files as chapters (SPLIT_ENABLED=true, implies SPLIT_ALWAYS).
+      # - ABS_PASSTHROUGH=true
+      # Required with ABS_PASSTHROUGH: Audiobookshelf as seen from this container
+      # - SERVER_ENDPOINT=http://audiobookshelf:80
     restart: unless-stopped

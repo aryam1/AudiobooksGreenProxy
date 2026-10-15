@@ -87,6 +87,15 @@ The feature is **off by default** and is meant for people who run **their own** 
 
 The proxy keeps the cut files in `/app/data/split_cache` and deletes them `SPLIT_CACHE_WINDOW_MIN` minutes (60 by default) after a sync started. If the proxy runs next to Audiobookshelf, `ABS_LIBRARY_PATH_MAP` lets it read the library directly instead of downloading every source file.
 
+## Using the watch app from the Connect IQ store (passthrough)
+
+The **Split large files** option exists only in builds of the watch app that include it. With the store version you can still get chapters by letting the proxy stand in for Audiobookshelf:
+
+1. In `docker-compose.yml` set `SPLIT_ENABLED=true`, `ABS_PASSTHROUGH=true` and `SERVER_ENDPOINT` (the address of Audiobookshelf as seen from the proxy container, e.g. `http://audiobookshelf:80`).
+2. In the watch app settings set **Server** to the address of the proxy (the same value as **Your proxy**).
+
+The proxy forwards only the requests the watch app makes (login, playlists, covers, file downloads, progress) and answers 404 to everything else, so other Audiobookshelf clients can't use the proxy address.
+
 ### Tests
 ```
 pip install -r requirements.txt -r requirements-dev.txt
