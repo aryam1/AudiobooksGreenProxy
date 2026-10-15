@@ -1,182 +1,15 @@
 """End-to-end tests: real ffmpeg, a fake Audiobookshelf server and the proxy app."""
 
 import asyncio
-import json
-import shutil
-import socket
-import subprocess
-import threading
 import time
-from pathlib import Path
 
 import pytest
-import uvicorn
-from fastapi import FastAPI, Header, HTTPException
-from fastapi.responses import FileResponse
-from fastapi.testclient import TestClient
 
-import audiobookshelf.redused_api as abs_api
-import audiobookshelf.split_service as split_api
-import books_proxy
 from audiobookshelf.split_cache import SplitCache
 from audiobookshelf.split_config import SplitConfig
-from audiobookshelf.split_service import SplitService
+from tests.helpers import BOOK, INO, probe, requires_ffmpeg, wait_for
 
-pytestmark = pytest.mark.skipif(
-    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
-    reason="ffmpeg is required",
-)
-
-BOOK = "li_test"
-INO = "77"
-CHAPTERS = [(0, "Opening Credits"), (12.5, "Chapter One"), (200.3, "Chapter Two")]
-DURATION = 420.0
-
-
-# *****************************************************************************
-# Fixtures
-
-
-@pytest.fixture(scope="session")
-def m4b(tmp_path_factory):
-    folder = tmp_path_factory.mktemp("media")
-    meta = folder / "meta.txt"
-    lines = [";FFMETADATA1", "title=Test Book"]
-    bounds = [start for start, _ in CHAPTERS] + [DURATION]
-    for (start, title), end in zip(CHAPTERS, bounds[1:]):
-        lines += ["[CHAPTER]", "TIMEBASE=1/1000", f"START={int(start * 1000)}"]
-        lines += [f"END={int(end * 1000)}", f"title={title}"]
-    meta.write_text("\n".join(lines) + "\n")
-    cover = folder / "cover.jpg"
-    _ffmpeg("-f", "lavfi", "-i", "color=c=red:s=64x64", "-frames:v", "1", str(cover))
-    book = folder / "book.m4b"
-    _ffmpeg(
-        "-f", "lavfi", "-i", f"sine=frequency=440:duration={DURATION}",
-        "-i", str(cover), "-i", str(meta),
-        "-map", "0:a", "-map", "1:v", "-map_metadata", "2", "-map_chapters", "2",
-        "-c:a", "aac", "-b:a", "48k", "-c:v", "copy",
-        "-disposition:v:0", "attached_pic", "-f", "mp4", str(book),
-    )
-    return book
-
-
-@pytest.fixture(scope="session")
-def fake_abs(m4b):
-    state = {"downloads": 0}
-    item = {
-        "id": BOOK,
-        "media": {
-            "metadata": {"title": "Test Book", "authors": [{"name": "Test Author"}]},
-            "chapters": [
-                {"id": i, "start": start, "end": start + 1, "title": title}
-                for i, (start, title) in enumerate(CHAPTERS)
-            ],
-            "audioFiles": [
-                {
-                    "ino": INO,
-                    "index": 1,
-                    "duration": DURATION,
-                    "codec": "aac",
-                    "metadata": {
-                        "filename": "book.m4b",
-                        "ext": ".m4b",
-                        "size": m4b.stat().st_size,
-                        "mtimeMs": 1000,
-                        "path": "/audiobooks/Test/book.m4b",
-                    },
-                }
-            ],
-        },
-    }
-    users = {"Bearer good": True, "Bearer nodl": False}
-    abs_app = FastAPI()
-
-    def check(authorization):
-        if authorization not in users:
-            raise HTTPException(status_code=401, detail="Unauthorized")
-
-    @abs_app.get("/api/me")
-    async def me(authorization: str = Header(None)):
-        check(authorization)
-        return {"id": "u", "permissions": {"download": users[authorization]}}
-
-    @abs_app.get("/api/items/{item_id}")
-    async def get_item(item_id: str, authorization: str = Header(None)):
-        check(authorization)
-        if item_id != BOOK:
-            raise HTTPException(status_code=404, detail="Not found")
-        return item
-
-    @abs_app.get("/api/items/{item_id}/file/{ino}/download")
-    async def download(item_id: str, ino: str, authorization: str = Header(None)):
-        check(authorization)
-        if not users[authorization]:
-            raise HTTPException(status_code=403)
-        state["downloads"] += 1
-        return FileResponse(m4b, media_type="audio/mp4")
-
-    port = _free_port()
-    server = uvicorn.Server(
-        uvicorn.Config(abs_app, host="127.0.0.1", port=port, log_level="warning")
-    )
-    thread = threading.Thread(target=server.run, daemon=True)
-    thread.start()
-    while not server.started:
-        time.sleep(0.05)
-    state["url"] = f"http://127.0.0.1:{port}"
-    yield state
-    server.should_exit = True
-    thread.join(timeout=5)
-
-
-@pytest.fixture
-def make_client(fake_abs, tmp_path, monkeypatch):
-    monkeypatch.setattr(abs_api, "sanitze_server_name", lambda server: fake_abs["url"])
-    clients = []
-
-    def factory(**overrides):
-        options = dict(
-            enabled=True,
-            min_file_mb=0,
-            min_duration_min=0,
-            min_segment_sec=10,
-            cache_dir=str(tmp_path / "cache"),
-        )
-        options.update(overrides)
-        service = SplitService(SplitConfig(**options).check_ffmpeg())
-        monkeypatch.setattr(split_api, "split_service", service)
-        client = TestClient(books_proxy.app)
-        client.__enter__()
-        clients.append(client)
-        return client, service
-
-    yield factory
-    for client in clients:
-        client.__exit__(None, None, None)
-
-
-# *****************************************************************************
-# Helpers
-
-
-def _ffmpeg(*args):
-    subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", *args], check=True)
-
-
-def _probe(path):
-    out = subprocess.run(
-        ["ffprobe", "-v", "error", "-show_entries",
-         "format=duration:format_tags=title,album,artist,track:stream=codec_type,codec_name",
-         "-of", "json", str(path)],
-        check=True, capture_output=True, text=True,
-    ).stdout
-    return json.loads(out)
-
-
-def _free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+pytestmark = requires_ffmpeg
 
 
 def _list(client, token="good", split=1):
@@ -194,15 +27,6 @@ def _segment(client, file_id, token="good"):
         params={"server": "x", "book_id": BOOK, "file_id": file_id},
         headers=headers,
     )
-
-
-def _wait_for(condition, timeout=30):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if condition():
-            return True
-        time.sleep(0.1)
-    return False
 
 
 # *****************************************************************************
@@ -227,8 +51,8 @@ def test_split_list_prefetch_and_download(make_client, tmp_path, fake_abs):
 
     # the list request alone prepares the whole book and drops the source copy
     book_dir = tmp_path / "cache" / BOOK
-    assert _wait_for(lambda: len(list(book_dir.rglob("*.m4a"))) == 3)
-    assert _wait_for(lambda: not list(book_dir.rglob("source*")))
+    assert wait_for(lambda: len(list(book_dir.rglob("*.m4a"))) == 3)
+    assert wait_for(lambda: not list(book_dir.rglob("source*")))
     assert (book_dir / ".sync_started").exists()
 
     resp = _segment(client, files[2]["id"])
@@ -237,10 +61,10 @@ def test_split_list_prefetch_and_download(make_client, tmp_path, fake_abs):
     assert int(resp.headers["content-length"]) == len(resp.content)
     out = tmp_path / "out.m4a"
     out.write_bytes(resp.content)
-    probe = _probe(out)
-    assert [s["codec_type"] for s in probe["streams"]] == ["audio"]  # cover dropped
-    assert float(probe["format"]["duration"]) == pytest.approx(219.7, abs=0.1)
-    tags = probe["format"]["tags"]
+    info = probe(out)
+    assert [s["codec_type"] for s in info["streams"]] == ["audio"]  # cover dropped
+    assert float(info["format"]["duration"]) == pytest.approx(219.7, abs=0.1)
+    tags = info["format"]["tags"]
     assert tags["title"] == "Chapter Two" and tags["album"] == "Test Book"
     assert tags["artist"] == "Test Author" and tags["track"] == "3/3"
 
@@ -285,16 +109,16 @@ def test_stale_segment_id_is_still_served(make_client, tmp_path):
     assert resp.status_code == 200
     out = tmp_path / "stale.m4a"
     out.write_bytes(resp.content)
-    probe = _probe(out)
-    assert float(probe["format"]["duration"]) == pytest.approx(50, abs=0.1)
-    assert probe["format"]["tags"]["title"] == "Chapter One"
+    info = probe(out)
+    assert float(info["format"]["duration"]) == pytest.approx(50, abs=0.1)
+    assert info["format"]["tags"]["title"] == "Chapter One"
 
 
 def test_window_purge_then_regenerate(make_client, tmp_path, fake_abs):
     client, service = make_client(cache_window_min=0.02)  # 1.2 s
     book_dir = tmp_path / "cache" / BOOK
     assert _segment(client, "77_0_12500").status_code == 200
-    _wait_for(lambda: not service.cache._tasks)  # let the background job finish
+    wait_for(lambda: not service.cache._tasks)  # let the background job finish
     assert book_dir.exists()
 
     time.sleep(1.5)
