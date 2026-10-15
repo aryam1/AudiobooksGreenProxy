@@ -103,21 +103,29 @@ class SplitService:
         return isinstance(permissions, dict) and bool(permissions.get("download"))
 
     # *************************************************************************
-    async def get_book(self, server, book_id, token, skip=0, limit=0, split=True):
-        """Same answer as redused_api.get_book, with large files replaced by segments."""
-        item = await self.get_item(server, book_id, token)
-        layout = chapter_split.build_layout(item, self.cfg, split=split)
+    async def get_layout(self, server, book_id, token, prefetch=True):
+        """Item and file layout of a book.
 
+        If the book has segments, this opens the sync window and (with
+        prefetch) starts cutting right away: the watch fetches covers, other
+        books and progress before it asks for the first chapter.
+        """
+        item = await self.get_item(server, book_id, token)
+        layout = chapter_split.build_layout(item, self.cfg, split=self.cfg.enabled)
         if chapter_split.has_segments(layout):
             safe_name(book_id)
             self.cache.open_window(book_id)
-            # Start cutting right away: the watch fetches covers, other books
-            # and progress before it asks for the first chapter.
-            if skip == 0 and await self._can_download_quietly(server, token):
+            if prefetch and await self._can_download_quietly(server, token):
                 self.cache.schedule_prepare(
                     abs_api.sanitze_server_name(server), book_id, item, layout, token
                 )
+        return item, layout
 
+    async def get_book(self, server, book_id, token, skip=0, limit=0):
+        """Same answer as redused_api.get_book, with large files replaced by segments."""
+        item, layout = await self.get_layout(
+            server, book_id, token, prefetch=skip == 0
+        )
         page = layout[skip:] if limit <= 0 else layout[skip : skip + limit]
         result = abs_api.get_book_info(item)
         result["total"] = len(layout)
