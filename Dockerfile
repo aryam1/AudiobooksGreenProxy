@@ -2,11 +2,11 @@ FROM python:3.12-slim
 
 WORKDIR /app
 
-# ffmpeg режет большие файлы на главы (SPLIT_ENABLED)
-# ffmpeg cuts large files into chapters (SPLIT_ENABLED)
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends ffmpeg && \
-    rm -rf /var/lib/apt/lists/*
+# ffmpeg режет большие файлы на главы (SPLIT_ENABLED).
+# Статическая сборка: только сам ffmpeg, без библиотек Debian
+# ffmpeg cuts large files into chapters (SPLIT_ENABLED).
+# A static build: just the ffmpeg binary, none of Debian's libraries
+COPY --from=docker.io/mwader/static-ffmpeg:9.0.2 /ffmpeg /usr/local/bin/ffmpeg
 
 # Установка зависимостей (используем кэш BuildKit для pip)
 COPY requirements.txt .
