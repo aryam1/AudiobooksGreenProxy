@@ -69,6 +69,17 @@ def test_split_list_prefetch_and_download(make_client, tmp_path, fake_abs):
     assert tags["artist"] == "Test Author" and tags["track"] == "3/3"
 
 
+def test_ready_is_logged_only_when_something_was_cut(make_client, caplog):
+    caplog.set_level("INFO", logger="audiobookshelf.split_cache")
+    client, service = make_client()
+    files = _list(client).json()["files"]
+    assert wait_for(lambda: "is ready: 3 segments" in caplog.text)
+    for file in files:
+        assert _segment(client, file["id"]).status_code == 200
+        assert wait_for(lambda: not service.cache._tasks)
+    assert caplog.text.count("is ready") == 1
+
+
 def test_plain_list_when_split_not_requested(make_client):
     client, _ = make_client()
     files = _list(client, split=0).json()["files"]

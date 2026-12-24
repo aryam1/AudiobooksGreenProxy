@@ -205,13 +205,23 @@ class SplitCache:
         async with self.activity(book_id):
             try:
                 started = time.monotonic()
+                missing = [
+                    entry
+                    for entry in segments
+                    if not self._segment_path(
+                        book_id, audio_file_by_ino(item, entry.ino), entry
+                    ).exists()
+                ]
                 for entry in segments:
                     await self.ensure_segment(server_url, book_id, item, entry, token)
                 await self._drop_sources(book_id, item, segments)
-                logger.info(
-                    f"The book {book_id} is ready: {len(segments)} segments "
-                    f"in {time.monotonic() - started:.1f} s"
-                )
+                # Runs again for every chapter the watch downloads: stay quiet
+                # when everything was already cut
+                if missing:
+                    logger.info(
+                        f"The book {book_id} is ready: {len(segments)} segments "
+                        f"in {time.monotonic() - started:.1f} s"
+                    )
             except HTTPException as e:
                 logger.error(f"Failed to prepare the book {book_id}: {e.detail}")
             except Exception:
@@ -242,8 +252,7 @@ class SplitCache:
             raise HTTPException(status_code=404, detail="File not found in the book")
         if entry.ext not in [".m4a", ".mp3"]:
             raise HTTPException(status_code=400, detail="Unsupported segment format")
-        source_dir = self._source_dir(book_id, audio_file)
-        target = source_dir / f"{entry.start_ms}_{entry.end_ms}{entry.ext}"
+        target = self._segment_path(book_id, audio_file, entry)
         async with self._lock((book_id, "segment", str(target))):
             if target.exists():
                 return target
@@ -385,6 +394,10 @@ class SplitCache:
             ]
         )
         return self._book_dir(book_id) / key
+
+    def _segment_path(self, book_id, audio_file, entry):
+        name = f"{entry.start_ms}_{entry.end_ms}{entry.ext}"
+        return self._source_dir(book_id, audio_file) / name
 
     def _source_path(self, book_id, audio_file):
         ext = (_metadata(audio_file).get("ext") or "").lower()
