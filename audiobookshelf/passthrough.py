@@ -78,6 +78,7 @@ async def start():
             "ABS_PASSTHROUGH=true requires SERVER_ENDPOINT "
             "(the address of Audiobookshelf as seen from the proxy)"
         )
+    split_api.quiet_access_log()
     settings.session = aiohttp.ClientSession(
         # Pass compressed bodies through untouched, Content-Length stays valid
         auto_decompress=False,
@@ -142,7 +143,10 @@ async def download(
         return await split_api.split_service.serve_segment(
             "", item_id, file_id, _token(authorization)
         )
-    return await forward(request)
+    report = await split_api.split_service.whole_file_reporter(
+        "", item_id, file_id, _token(authorization)
+    )
+    return await forward(request, report)
 
 
 # *****************************************************************************
@@ -174,7 +178,7 @@ async def progress(request: Request):
     return await forward(request)
 
 
-async def forward(request: Request):
+async def forward(request: Request, report=None):
     if settings.session is None:
         raise HTTPException(status_code=503, detail="Passthrough is not running")
     url = upstream_url() + request.url.path
@@ -199,7 +203,11 @@ async def forward(request: Request):
             status_code=502, detail=f"Audiobookshelf is unreachable: {e}"
         )
 
-    response = StreamingResponse(_stream(upstream), status_code=upstream.status)
+    if upstream.status not in (200, 206):
+        report = None  # errors are in the access log
+    response = StreamingResponse(
+        _stream(upstream, report), status_code=upstream.status
+    )
     # The exact header bytes ABS sent, repeated ones (Set-Cookie) included.
     # Keeping Content-Length stops downloads from switching to chunked transfer.
     response.raw_headers = [
@@ -210,9 +218,15 @@ async def forward(request: Request):
     return response
 
 
-async def _stream(upstream):
+async def _stream(upstream, report=None):
+    sent = 0
+    complete = False
     try:
         async for chunk in upstream.content.iter_chunked(_CHUNK):
             yield chunk
+            sent += len(chunk)
+        complete = True
     finally:
         upstream.release()
+        if report is not None:
+            report(upstream.content_length or sent, sent, complete)

@@ -69,6 +69,22 @@ def test_without_splitting_real_files_stream_from_abs(passthrough_client, m4b):
     assert resp.headers["content-type"] == "audio/mp4"
 
 
+def test_whole_files_are_logged_by_name(passthrough_client, caplog):
+    caplog.set_level("INFO", logger="audiobookshelf.split_service")
+    client, _ = passthrough_client(enabled=False)
+    url = f"/api/items/{BOOK}/file/{INO}/download"
+    for _ in range(2):
+        assert client.get(url, headers=AUTH).status_code == 200
+    lines = [r.getMessage() for r in caplog.records if " file " in r.getMessage()]
+    assert len(lines) == 2
+    assert lines[0].startswith('"Test Book" file 1/1: ') and lines[0].endswith(" MB")
+    assert lines[1].endswith(" MB, requested again")
+
+    # errors are left to the access log
+    assert client.get(url, headers={"Authorization": "Bearer nodl"}).status_code == 403
+    assert len([r for r in caplog.records if " file " in r.getMessage()]) == 2
+
+
 def test_watch_requests_are_forwarded(passthrough_client, fake_abs):
     client, _ = passthrough_client()
 

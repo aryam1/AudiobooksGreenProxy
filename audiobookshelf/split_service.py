@@ -27,15 +27,16 @@ _AUTH_TTL_SEC = 300
 _MEDIA_TYPES = {".m4a": "audio/mp4", ".mp3": "audio/mpeg"}
 
 
-# Routine requests of the watch. Chapter downloads get a readable line of their
-# own (see _log_transfer), the rest only matter when they fail.
+# Routine requests of the watch. Downloads get a readable line of their own
+# (see log_transfer), the rest only matter when they fail.
 _ROUTINE_REQUEST = re.compile(
     r"^/audiobookshelf/(split_file|login|playlists?|book|set_progress)(\?|$)"
     r"|^/login$"
     r"|^/api/(playlists|me/progress)(/|\?|$)"
     r"|^/api/items/[^/]+(\?|$|/cover)"
-    r"|^/api/items/[^/]+/file/[^/]+_\d+_\d+/download"
+    r"|^/api/items/[^/]+/file/[^/]+/download"
 )
+_PROGRESS_REQUEST = "/api/me/progress/"
 
 
 def _hide_routine_requests(record):
@@ -44,15 +45,26 @@ def _hide_routine_requests(record):
     args = record.args
     if not isinstance(args, tuple) or len(args) != 5:
         return True
-    return not (args[4] in (200, 206) and _ROUTINE_REQUEST.match(str(args[2])))
+    path, status = str(args[2]), args[4]
+    if status == 404 and path.startswith(_PROGRESS_REQUEST):
+        # Audiobookshelf's answer for a book that hasn't been started yet
+        return False
+    return not (status in (200, 206) and _ROUTINE_REQUEST.match(path))
 
 
-def _log_transfer(item, entry, size, again, sent, complete, seconds):
+def quiet_access_log():
+    # Call at startup and not at import: uvicorn sets up its loggers in between
+    logging.getLogger("uvicorn.access").addFilter(_hide_routine_requests)
+
+
+def log_transfer(item, entry, size, again, sent, complete, seconds):
     # No duration or speed: a reverse proxy or CDN takes the file at once and
     # passes it on at the pace of the watch, which can't be seen from here
     position = f" {entry.number}/{entry.total}" if entry.number else ""
     title = " ".join(entry.title.split())
-    name = f"{book_title(item) or 'Book'} file{position} ({title})"
+    name = f"{book_title(item) or 'Book'} file{position}"
+    if title:
+        name += f" ({title})"
     suffix = ", requested again" if again else ""
     if complete:
         logger.info(f"{name}: {size / 1048576:.1f} MB{suffix}")
@@ -114,8 +126,7 @@ class SplitService:
     async def start(self):
         if not self.cfg.enabled:
             return
-        # Here and not at import: uvicorn sets up its loggers before the startup
-        logging.getLogger("uvicorn.access").addFilter(_hide_routine_requests)
+        quiet_access_log()
         await asyncio.to_thread(self.cache.cleanup_partial_files)
         self._purge_task = asyncio.create_task(self.cache.purge_loop())
         logger.info(
@@ -187,6 +198,34 @@ class SplitService:
             logger.warning(f"Unable to check download permission: {e.detail}")
             return False
 
+    def _requested_again(self, book_id, file_id):
+        again = self._last_file.get(book_id) == file_id
+        self._last_file[book_id] = file_id
+        return again
+
+    async def whole_file_reporter(self, server, book_id, file_id, token):
+        """log_transfer for a file that is passed through uncut.
+
+        Only for the log, so a failed lookup never gets in the way of the download.
+        """
+        again = self._requested_again(book_id, file_id)
+        item, entry = {}, None
+        try:
+            item = await self.get_item(server, book_id, token)
+            layout = chapter_split.build_layout(item, self.cfg, split=self.cfg.enabled)
+            entry = chapter_split.find_entry(layout, file_id)
+        except Exception as e:
+            logger.debug(f"Unable to look up the file {file_id}: {e!r}")
+        if entry is None:
+            entry = chapter_split.Entry(
+                chapter_split.FILE, file_id, "", 0, 0, title=f"id {file_id}"
+            )
+        return functools.partial(self._report_whole_file, item, entry, again)
+
+    @staticmethod
+    def _report_whole_file(item, entry, again, size, sent, complete):
+        log_transfer(item, entry, size, again, sent, complete, 0)
+
     # *************************************************************************
     async def serve_segment(self, server, book_id, file_id, token):
         if not self.cfg.enabled:
@@ -225,15 +264,14 @@ class SplitService:
         except BaseException:
             await self.cache.leave(book_id)
             raise
-        again = self._last_file.get(book_id) == file_id
-        self._last_file[book_id] = file_id
+        again = self._requested_again(book_id, file_id)
         return TrackedFileResponse(
             path,
             media_type=_MEDIA_TYPES[entry.ext],
             filename=entry.filename,
             on_finish=functools.partial(self.cache.leave, book_id),
             on_report=functools.partial(
-                _log_transfer, item, entry, path.stat().st_size, again
+                log_transfer, item, entry, path.stat().st_size, again
             ),
         )
 
