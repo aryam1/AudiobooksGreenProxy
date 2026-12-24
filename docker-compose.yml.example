@@ -1,8 +1,8 @@
 services:
   audiobooks_green_proxy:
-    image: ghcr.io/fabrikant/audiobooks_green_proxy:latest
+    image: ghcr.io/aryam1/audiobooks_green_proxy:latest
     container_name: audiobooks_green_proxy
-    init:true
+    init: true
     ports:
       - "8081:8081"
     volumes:
