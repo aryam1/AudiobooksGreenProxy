@@ -43,17 +43,55 @@ def safe_name(value):
 
 
 class TrackedFileResponse(FileResponse):
-    """FileResponse that reports when sending has finished, failed or was aborted."""
+    """FileResponse that reports when sending has finished, failed or was aborted.
 
-    def __init__(self, *args, on_finish, **kwargs):
+    on_report(sent_bytes, complete, seconds) is called before on_finish.
+    """
+
+    def __init__(self, *args, on_finish, on_report=None, **kwargs):
         super().__init__(*args, **kwargs)
         self._on_finish = on_finish
+        self._on_report = on_report
 
     async def __call__(self, scope, receive, send):
+        started = time.monotonic()
+        sent = 0
+        complete = False
+        lost_at = None
+
+        async def counting_send(message):
+            nonlocal sent, complete
+            if message["type"] == "http.response.body":
+                if not message.get("more_body"):
+                    complete = True
+                await send(message)
+                sent += len(message.get("body", b""))
+            else:
+                await send(message)
+
+        async def watch_disconnect():
+            # The server silently ignores writes to a closed connection, so
+            # this is the only way to notice that the client has gone
+            nonlocal lost_at
+            while (await receive())["type"] != "http.disconnect":
+                pass
+            if not complete:
+                lost_at = sent
+
+        watcher = asyncio.create_task(watch_disconnect())
         try:
-            await super().__call__(scope, receive, send)
+            await super().__call__(scope, receive, counting_send)
         finally:
-            await self._on_finish()
+            watcher.cancel()
+            try:
+                if self._on_report is not None:
+                    self._on_report(
+                        sent if lost_at is None else lost_at,
+                        complete and lost_at is None,
+                        time.monotonic() - started,
+                    )
+            finally:
+                await self._on_finish()
 
 
 class SplitCache:
@@ -67,6 +105,8 @@ class SplitCache:
         self._tasks = {}
         # Mapped sources already reported as missing
         self._missing = set()
+        # Book titles for the log
+        self._titles = {}
 
     # *************************************************************************
     # Sync window and activity tracking
@@ -159,7 +199,7 @@ class SplitCache:
         await asyncio.to_thread(shutil.rmtree, self.root / book_id, True)
         for key in [key for key in self._locks if key[0] == book_id]:
             del self._locks[key]
-        logger.info(f"Split cache of the book {book_id} removed: {reason}")
+        logger.info(f"Split cache of {self._name(book_id)} removed: {reason}")
 
     def cleanup_partial_files(self):
         if not self.root.exists():
@@ -187,6 +227,7 @@ class SplitCache:
         Runs once per book at a time and is detached from the request that
         started it, so a watch giving up on a slow response doesn't lose work.
         """
+        self._titles[book_id] = book_title(item)
         running = self._tasks.get(book_id)
         if running is not None and not running.done():
             return
@@ -219,13 +260,13 @@ class SplitCache:
                 # when everything was already cut
                 if missing:
                     logger.info(
-                        f"The book {book_id} is ready: {len(segments)} segments "
+                        f"{self._name(book_id)} is ready: {len(segments)} segments "
                         f"in {time.monotonic() - started:.1f} s"
                     )
             except HTTPException as e:
-                logger.error(f"Failed to prepare the book {book_id}: {e.detail}")
+                logger.error(f"Failed to prepare {self._name(book_id)}: {e.detail}")
             except Exception:
-                logger.exception(f"Failed to prepare the book {book_id}")
+                logger.exception(f"Failed to prepare {self._name(book_id)}")
 
     async def _drop_sources(self, book_id, item, segments):
         # Once every segment exists the source copy is dead weight
@@ -378,6 +419,9 @@ class SplitCache:
             message = stderr.decode("utf-8", "replace").strip()[-500:]
             raise HTTPException(status_code=500, detail=f"ffmpeg failed: {message}")
 
+    def _name(self, book_id):
+        return self._titles.get(book_id) or f"The book {book_id}"
+
     # *************************************************************************
     # Paths
 
@@ -430,6 +474,12 @@ class SplitCache:
         if lock is None:
             lock = self._locks[key] = asyncio.Lock()
         return lock
+
+
+def book_title(item):
+    metadata = (item.get("media") or {}).get("metadata") or {}
+    title = " ".join(str(metadata.get("title") or "").split())
+    return f'"{title}"' if title else ""
 
 
 def _metadata(audio_file):

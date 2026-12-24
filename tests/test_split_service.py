@@ -1,12 +1,14 @@
 """End-to-end tests: real ffmpeg, a fake Audiobookshelf server and the proxy app."""
 
 import asyncio
+import logging
 import time
 
 import pytest
 
-from audiobookshelf.split_cache import SplitCache
+from audiobookshelf.split_cache import SplitCache, TrackedFileResponse
 from audiobookshelf.split_config import SplitConfig
+from audiobookshelf.split_service import _hide_segment_requests
 from tests.helpers import BOOK, INO, probe, requires_ffmpeg, wait_for
 
 pytestmark = requires_ffmpeg
@@ -78,6 +80,63 @@ def test_ready_is_logged_only_when_something_was_cut(make_client, caplog):
         assert _segment(client, file["id"]).status_code == 200
         assert wait_for(lambda: not service.cache._tasks)
     assert caplog.text.count("is ready") == 1
+
+
+def test_transfers_are_logged_by_name(make_client, caplog):
+    caplog.set_level("INFO", logger="audiobookshelf")
+    client, _ = make_client()
+    assert _segment(client, "77_12500_200300").status_code == 200
+    assert '"Test Book" chapter 2/3 (Chapter One): sent ' in caplog.text
+
+
+@pytest.mark.parametrize(
+    "path, status, shown",
+    [
+        ("/api/items/b/file/77_0_12500/download", 200, False),
+        ("/audiobookshelf/split_file?book_id=b", 200, False),
+        ("/api/items/b/file/77_0_12500/download", 403, True),
+        ("/api/items/b/file/77/download", 200, True),
+        ("/api/playlists", 200, True),
+    ],
+)
+def test_access_log_hides_only_successful_segments(path, status, shown):
+    record = logging.LogRecord(
+        "uvicorn.access", logging.INFO, "", 0, "", ("ip", "GET", path, "1.1", status), None
+    )
+    assert _hide_segment_requests(record) is shown
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_lost_connection_is_reported(tmp_path, disconnect):
+    path = tmp_path / "chapter.m4a"
+    path.write_bytes(b"x" * 1_000_000)
+    reports = []
+
+    async def scenario():
+        gone = asyncio.Event()
+
+        async def receive():
+            await gone.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            if disconnect and message["type"] == "http.response.body":
+                gone.set()
+            await asyncio.sleep(0.01)
+
+        async def finish():
+            reports.append("finished")
+
+        response = TrackedFileResponse(
+            path, on_finish=finish, on_report=lambda *args: reports.append(args)
+        )
+        await response({"type": "http", "method": "GET", "headers": []}, receive, send)
+
+    asyncio.run(scenario())
+    (sent, complete, _), last = reports
+    assert last == "finished"
+    assert complete is not disconnect
+    assert sent < 1_000_000 if disconnect else sent == 1_000_000
 
 
 def test_plain_list_when_split_not_requested(make_client):

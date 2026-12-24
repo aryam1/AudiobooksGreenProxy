@@ -4,13 +4,19 @@ import asyncio
 import functools
 import hashlib
 import logging
+import re
 import time
 
 from fastapi import HTTPException
 
 import audiobookshelf.redused_api as abs_api
 from audiobookshelf import chapter_split
-from audiobookshelf.split_cache import SplitCache, TrackedFileResponse, safe_name
+from audiobookshelf.split_cache import (
+    SplitCache,
+    TrackedFileResponse,
+    book_title,
+    safe_name,
+)
 from audiobookshelf.split_config import SplitConfig
 
 logger = logging.getLogger(__name__)
@@ -19,6 +25,34 @@ logger = logging.getLogger(__name__)
 # without asking Audiobookshelf again. Saves ~2 requests per chapter.
 _AUTH_TTL_SEC = 300
 _MEDIA_TYPES = {".m4a": "audio/mp4", ".mp3": "audio/mpeg"}
+
+
+# Requests that get a readable log line of their own (see _log_transfer)
+_SEGMENT_REQUEST = re.compile(
+    r"^/audiobookshelf/split_file\?|^/api/items/[^/]+/file/[^/]+_\d+_\d+/download"
+)
+
+
+def _hide_segment_requests(record):
+    """Filter for the access log: drops successful chapter downloads."""
+    # uvicorn's args: client, method, path, http version, status
+    args = record.args
+    if not isinstance(args, tuple) or len(args) != 5:
+        return True
+    return not (args[4] in (200, 206) and _SEGMENT_REQUEST.match(str(args[2])))
+
+
+def _log_transfer(item, entry, size, sent, complete, seconds):
+    position = f"{entry.number}/{entry.total} " if entry.number else ""
+    title = " ".join(entry.title.split())
+    name = f"{book_title(item) or 'Book'} chapter {position}({title})"
+    if complete:
+        logger.info(f"{name}: sent {size / 1048576:.1f} MB in {seconds:.0f} s")
+    else:
+        logger.warning(
+            f"{name}: connection lost after {sent / 1048576:.1f} "
+            f"of {size / 1048576:.1f} MB ({seconds:.0f} s)"
+        )
 
 
 class _TtlCache:
@@ -70,6 +104,8 @@ class SplitService:
     async def start(self):
         if not self.cfg.enabled:
             return
+        # Here and not at import: uvicorn sets up its loggers before the startup
+        logging.getLogger("uvicorn.access").addFilter(_hide_segment_requests)
         await asyncio.to_thread(self.cache.cleanup_partial_files)
         self._purge_task = asyncio.create_task(self.cache.purge_loop())
         logger.info(
@@ -184,6 +220,9 @@ class SplitService:
             media_type=_MEDIA_TYPES[entry.ext],
             filename=entry.filename,
             on_finish=functools.partial(self.cache.leave, book_id),
+            on_report=functools.partial(
+                _log_transfer, item, entry, path.stat().st_size
+            ),
         )
 
 
