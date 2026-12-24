@@ -4,6 +4,7 @@ import asyncio
 import functools
 import hashlib
 import logging
+import os
 import re
 import time
 
@@ -92,6 +93,14 @@ class SplitService:
             f"Splitting of large files is enabled. Cache: {self.cfg.cache_dir}, "
             f"kept for {self.cfg.cache_window_min:g} min after the last use"
         )
+        for abs_path, path in self.cfg.library_path_map:
+            if os.path.isdir(path):
+                logger.info(f"Reading {abs_path} directly from {path}")
+            else:
+                logger.warning(
+                    f"{path} (ABS_LIBRARY_PATH_MAP) doesn't exist here, so books are "
+                    "downloaded from Audiobookshelf. Check the path and the volume"
+                )
 
     async def stop(self):
         if self._purge_task is not None:

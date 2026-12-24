@@ -104,6 +104,7 @@ class SplitCache:
         self._locks = defaultdict(asyncio.Lock)  # by path of the file being made
         self._tasks = {}
         self._missing = set()  # mapped sources already reported as missing
+        self._names = {}  # of the books by folder, for the log
 
     # *************************************************************************
     # Segments
@@ -128,8 +129,10 @@ class SplitCache:
                 await self.ensure_segment(book, segment)
             for source in (self.root / book.folder).glob("*/source"):
                 source.unlink(missing_ok=True)
-        except Exception as e:
-            logger.error(f"Failed to prepare {book.name}: {getattr(e, 'detail', '') or repr(e)}")
+        except HTTPException as e:
+            logger.error(f"Failed to prepare {book.name}: {e.detail}")
+        except Exception:
+            logger.exception(f"Failed to prepare {book.name}")
         else:
             seconds = time.monotonic() - started
             logger.info(f"{book.name} is ready: {len(segments)} segments in {seconds:.1f} s")
@@ -137,6 +140,7 @@ class SplitCache:
     async def ensure_segment(self, book, segment):
         """Path of the cut file, which is made if necessary."""
         target = self._path(book, segment)
+        self._names[book.folder] = book.name
         async with self._locks[target]:
             target.parent.mkdir(parents=True, exist_ok=True)
             os.utime(self.root / book.folder)
@@ -226,11 +230,13 @@ class SplitCache:
                     timeout=aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=300),
                 ) as resp:
                     if resp.status != 200:
-                        # 204: Audiobookshelf leaves the file to nginx (X-Accel-Redirect)
-                        hint = ". Use ABS_LIBRARY_PATH_MAP" if resp.status == 204 else ""
+                        reason = (await resp.content.read(500)).decode("utf-8", "replace")
+                        if resp.status == 204:
+                            reason = "left to nginx (X-Accel-Redirect)? Use ABS_LIBRARY_PATH_MAP"
                         raise HTTPException(
                             status_code=resp.status if resp.status >= 400 else 502,
-                            detail=f"Audiobookshelf answered {resp.status} for the source file{hint}",
+                            detail="Audiobookshelf didn't send the source file: "
+                            f"{resp.status} {' '.join(reason.split())}",
                         )
                     with open(partial, "wb") as file:
                         async for chunk in resp.content.iter_chunked(1024 * 1024):
@@ -244,7 +250,10 @@ class SplitCache:
                 )
             os.replace(partial, target)
             seconds = time.monotonic() - started
-            logger.info(f"Source fetched: {written / 1048576:.1f} MB in {seconds:.1f} s")
+            logger.info(
+                f"{book.name}: source fetched from Audiobookshelf, "
+                f"{written / 1048576:.1f} MB in {seconds:.1f} s"
+            )
             return target
 
     # *************************************************************************
@@ -274,10 +283,13 @@ class SplitCache:
         for used, folder in sorted(folders, reverse=True):
             total += sum(f.stat().st_size for f in folder.rglob("*") if f.is_file())
             age = time.time() - used
+            expired = age > self.cfg.cache_window_min * 60
             too_much = 0 < self.cfg.cache_max_gb * 1024**3 < total and age > _IN_USE_SEC
-            if folder.name not in busy and (too_much or age > self.cfg.cache_window_min * 60):
+            if folder.name not in busy and (expired or too_much):
                 shutil.rmtree(folder, ignore_errors=True)
-                logger.info(f"Removed the cut files of a book not used for {age / 60:.0f} min")
+                name = self._names.pop(folder.name, f"Book {folder.name}")
+                reason = "" if expired else "size limit reached, "
+                logger.info(f"{name}: cut files removed, {reason}last used {age / 60:.0f} min ago")
 
     async def stop(self):
         tasks = list(self._tasks.values())

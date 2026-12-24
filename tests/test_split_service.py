@@ -187,6 +187,24 @@ def test_segment_auth_and_validation(make_client):
     assert resp.status_code == 400
 
 
+def test_errors_of_audiobookshelf_are_passed_on(make_client, monkeypatch, caplog):
+    client, service = make_client()
+
+    async def allowed(*args):
+        return True
+
+    monkeypatch.setattr(service, "_can_download", allowed)
+    resp = _segment(client, "77_0_12500", token="nodl")
+    assert resp.status_code == 403
+    assert "403" in resp.json()["detail"] and "Forbidden" in resp.json()["detail"]
+    assert wait_for(lambda: 'Failed to prepare "Test Book"' in caplog.text)
+
+
+def test_wrong_library_path_is_reported_at_startup(make_client, tmp_path, caplog):
+    make_client(library_path_map=(("/audiobooks", str(tmp_path / "nope")),))
+    assert "(ABS_LIBRARY_PATH_MAP) doesn't exist here" in caplog.text
+
+
 def test_answers_are_remembered_without_the_token(make_client, fake_abs):
     client, service = make_client()
     before = len(fake_abs["hits"])
@@ -250,16 +268,21 @@ def _left(cache):
     return {path.name for path in cache.root.iterdir()}
 
 
-def test_unused_books_are_removed(tmp_path):
+def test_unused_books_are_removed(tmp_path, caplog):
+    caplog.set_level("INFO", logger="audiobookshelf")
     cache = _cache(tmp_path, fresh=1, expired=61)
+    cache._names["expired"] = '"Old Book"'
     asyncio.run(cache.purge())
     assert _left(cache) == {"fresh"}
+    assert '"Old Book": cut files removed, last used 61 min ago' in caplog.text
 
 
-def test_size_limit_removes_the_oldest_but_nothing_in_use(tmp_path):
+def test_size_limit_removes_the_oldest_but_nothing_in_use(tmp_path, caplog):
+    caplog.set_level("INFO", logger="audiobookshelf")
     cache = _cache(tmp_path, a=20, b=40)  # the limit is about 1600 bytes
     asyncio.run(cache.purge())
     assert _left(cache) == {"a"}
+    assert "Book b: cut files removed, size limit reached" in caplog.text
     cache = _cache(tmp_path / "2", a=2, b=5)
     asyncio.run(cache.purge())
     assert _left(cache) == {"a", "b"}
