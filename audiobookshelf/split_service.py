@@ -27,31 +27,39 @@ _AUTH_TTL_SEC = 300
 _MEDIA_TYPES = {".m4a": "audio/mp4", ".mp3": "audio/mpeg"}
 
 
-# Requests that get a readable log line of their own (see _log_transfer)
-_SEGMENT_REQUEST = re.compile(
-    r"^/audiobookshelf/split_file\?|^/api/items/[^/]+/file/[^/]+_\d+_\d+/download"
+# Routine requests of the watch. Chapter downloads get a readable line of their
+# own (see _log_transfer), the rest only matter when they fail.
+_ROUTINE_REQUEST = re.compile(
+    r"^/audiobookshelf/(split_file|login|playlists?|book|set_progress)(\?|$)"
+    r"|^/login$"
+    r"|^/api/(playlists|me/progress)(/|\?|$)"
+    r"|^/api/items/[^/]+(\?|$|/cover)"
+    r"|^/api/items/[^/]+/file/[^/]+_\d+_\d+/download"
 )
 
 
-def _hide_segment_requests(record):
-    """Filter for the access log: drops successful chapter downloads."""
+def _hide_routine_requests(record):
+    """Filter for the access log: drops successful routine requests."""
     # uvicorn's args: client, method, path, http version, status
     args = record.args
     if not isinstance(args, tuple) or len(args) != 5:
         return True
-    return not (args[4] in (200, 206) and _SEGMENT_REQUEST.match(str(args[2])))
+    return not (args[4] in (200, 206) and _ROUTINE_REQUEST.match(str(args[2])))
 
 
-def _log_transfer(item, entry, size, sent, complete, seconds):
-    position = f"{entry.number}/{entry.total} " if entry.number else ""
+def _log_transfer(item, entry, size, again, sent, complete, seconds):
+    # No duration or speed: a reverse proxy or CDN takes the file at once and
+    # passes it on at the pace of the watch, which can't be seen from here
+    position = f" {entry.number}/{entry.total}" if entry.number else ""
     title = " ".join(entry.title.split())
-    name = f"{book_title(item) or 'Book'} chapter {position}({title})"
+    name = f"{book_title(item) or 'Book'} file{position} ({title})"
+    suffix = ", requested again" if again else ""
     if complete:
-        logger.info(f"{name}: sent {size / 1048576:.1f} MB in {seconds:.0f} s")
+        logger.info(f"{name}: {size / 1048576:.1f} MB{suffix}")
     else:
         logger.warning(
-            f"{name}: connection lost after {sent / 1048576:.1f} "
-            f"of {size / 1048576:.1f} MB ({seconds:.0f} s)"
+            f"{name}: aborted after {sent / 1048576:.1f} "
+            f"of {size / 1048576:.1f} MB{suffix}"
         )
 
 
@@ -96,6 +104,8 @@ class SplitService:
         self._items = _TtlCache(_AUTH_TTL_SEC)
         self._users = _TtlCache(_AUTH_TTL_SEC)
         self._purge_task = None
+        # Last file requested of each book, to point out repeated downloads
+        self._last_file = {}
 
     def should_split(self, requested):
         return self.cfg.enabled and (bool(requested) or self.cfg.always)
@@ -105,7 +115,7 @@ class SplitService:
         if not self.cfg.enabled:
             return
         # Here and not at import: uvicorn sets up its loggers before the startup
-        logging.getLogger("uvicorn.access").addFilter(_hide_segment_requests)
+        logging.getLogger("uvicorn.access").addFilter(_hide_routine_requests)
         await asyncio.to_thread(self.cache.cleanup_partial_files)
         self._purge_task = asyncio.create_task(self.cache.purge_loop())
         logger.info(
@@ -215,13 +225,15 @@ class SplitService:
         except BaseException:
             await self.cache.leave(book_id)
             raise
+        again = self._last_file.get(book_id) == file_id
+        self._last_file[book_id] = file_id
         return TrackedFileResponse(
             path,
             media_type=_MEDIA_TYPES[entry.ext],
             filename=entry.filename,
             on_finish=functools.partial(self.cache.leave, book_id),
             on_report=functools.partial(
-                _log_transfer, item, entry, path.stat().st_size
+                _log_transfer, item, entry, path.stat().st_size, again
             ),
         )
 

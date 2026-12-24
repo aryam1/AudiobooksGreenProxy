@@ -103,14 +103,15 @@ New books are split automatically. Books already on the watch keep their files: 
 
 # Troubleshooting
 
-Follow the chapter downloads with:
+Each file the watch downloads gets one line in the log. Follow them with:
 
 ```
-docker logs -f audiobooks_green_proxy 2>&1 | grep chapter
+docker logs -f audiobooks_green_proxy 2>&1 | grep file
 ```
 
 - **`Mapped source ... not found, downloading instead`**: check the library volume and `ABS_LIBRARY_PATH_MAP`. If the path in the message starts with `/app/`, the leading `/` is missing in the mapping.
-- **`connection lost after ...`**: the connection dropped during a chapter. Keep the watch on its charger and close to the router.
+- **`aborted after ...` or `requested again`**: the connection dropped during a file. Keep the watch on its charger and close to the router.
+- **Syncs of long books keep stopping**: try fewer, bigger files, for example `SPLIT_MAX_SEGMENTS=20`, or `SPLIT_ENABLED=false` to send whole files again. Re-add the book afterwards.
 - **The watch says the sync is complete, but the book isn't**: the app skips chapters that fail to download. Sync again; only the missing ones are downloaded.
 - **Error `-101` on the watch**: too many requests are queued on the watch itself. Restart the watch and sync again.
 - **Updating the container interrupts downloads**: wait until the watch has finished syncing.

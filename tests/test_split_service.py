@@ -8,7 +8,7 @@ import pytest
 
 from audiobookshelf.split_cache import SplitCache, TrackedFileResponse
 from audiobookshelf.split_config import SplitConfig
-from audiobookshelf.split_service import _hide_segment_requests
+from audiobookshelf.split_service import _hide_routine_requests
 from tests.helpers import BOOK, INO, probe, requires_ffmpeg, wait_for
 
 pytestmark = requires_ffmpeg
@@ -85,8 +85,12 @@ def test_ready_is_logged_only_when_something_was_cut(make_client, caplog):
 def test_transfers_are_logged_by_name(make_client, caplog):
     caplog.set_level("INFO", logger="audiobookshelf")
     client, _ = make_client()
-    assert _segment(client, "77_12500_200300").status_code == 200
-    assert '"Test Book" chapter 2/3 (Chapter One): sent ' in caplog.text
+    for _ in range(2):
+        assert _segment(client, "77_12500_200300").status_code == 200
+    lines = [r.getMessage() for r in caplog.records if " file 2/3 " in r.getMessage()]
+    assert len(lines) == 2
+    assert lines[0].startswith('"Test Book" file 2/3 (Chapter One): ')
+    assert lines[0].endswith(" MB") and lines[1].endswith(" MB, requested again")
 
 
 @pytest.mark.parametrize(
@@ -96,14 +100,19 @@ def test_transfers_are_logged_by_name(make_client, caplog):
         ("/audiobookshelf/split_file?book_id=b", 200, False),
         ("/api/items/b/file/77_0_12500/download", 403, True),
         ("/api/items/b/file/77/download", 200, True),
-        ("/api/playlists", 200, True),
+        ("/audiobookshelf/playlist?server=x&playlist_id=p", 200, False),
+        ("/audiobookshelf/playlist?server=x&playlist_id=p", 401, True),
+        ("/audiobookshelf/login", 200, False),
+        ("/api/me/progress/b", 200, False),
+        ("/api/items/b/cover?width=133", 200, False),
+        ("/", 200, True),
     ],
 )
-def test_access_log_hides_only_successful_segments(path, status, shown):
+def test_access_log_hides_only_successful_routine_requests(path, status, shown):
     record = logging.LogRecord(
         "uvicorn.access", logging.INFO, "", 0, "", ("ip", "GET", path, "1.1", status), None
     )
-    assert _hide_segment_requests(record) is shown
+    assert _hide_routine_requests(record) is shown
 
 
 @pytest.mark.parametrize("disconnect", [False, True])
