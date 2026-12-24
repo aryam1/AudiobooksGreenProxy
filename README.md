@@ -1,102 +1,171 @@
-[English](/README_en.md) 
-
 # AudiobooksGreenProxy
 
-Это self hosted прокси для работы в связке с плеером аудиокниг [AudiobooksGreen](https://github.com/fabrikant/AudiobooksGreen).
+A self-hosted proxy between a Garmin watch running [Audiobooks Green](https://github.com/fabrikant/AudiobooksGreen) and an [Audiobookshelf](https://www.audiobookshelf.org/) server.
 
-# Способы установки и запуска
+This is a fork of [fabrikant/AudiobooksGreenProxy](https://github.com/fabrikant/AudiobooksGreenProxy). It adds:
 
-## Docker compose - из готового образа (рекомендуется)
-Создать на вашем сервере каталог. Создать в нем файл **docker-compose.yml** с содержимым из файла [docker-compose.yml.example](https://github.com/fabrikant/AudiobooksGreenProxy/blob/main/docker-compose.yml.example). Следуя рекомендациям из комментариев установить свои значения. 
+- **Chapter splitting**: large single-file books are sent to the watch as one file per chapter.
+- **Audiobookshelf passthrough**: splitting works with the unmodified watch app from the Connect IQ store.
+- **`SERVER_ENDPOINT`**: the proxy can reach Audiobookshelf over the local Docker network.
 
-Рядом с файлом **docker-compose.yml** создать каталог **data**
+Splitting and passthrough are off unless you enable them.
 
-### Запуск
+# Quick start: splitting with the store app
+
+You need Docker, an Audiobookshelf server, and a domain name with a valid HTTPS certificate for the proxy (Garmin devices refuse plain HTTP).
+
+## 1. Create `docker-compose.yml`
+
+This example assumes that Audiobookshelf runs in a container named `audiobookshelf` on a shared Docker network named `proxy`, and that a reverse proxy on that network handles HTTPS and forwards to port 8081.
+
+```yaml
+networks:
+  proxy:
+    external: true
+
+services:
+  audiobooks_green_proxy:
+    image: ghcr.io/aryam1/audiobooks_green_proxy:latest
+    container_name: audiobooks_green_proxy
+    init: true
+    networks:
+      - proxy
+    volumes:
+      - ./data:/app/data
+      # Your library on the host, read-only
+      - /path/to/audiobooks:/abs-library:ro
+    environment:
+      - LOG_LEVEL=info
+      # Audiobookshelf as seen from this container
+      - SERVER_ENDPOINT=http://audiobookshelf:80
+      - SPLIT_ENABLED=true
+      - ABS_PASSTHROUGH=true
+      # <library path inside the Audiobookshelf container>:<path inside this container>
+      - ABS_LIBRARY_PATH_MAP=/audiobooks:/abs-library
+      # Keep the cut files long enough for a slow sync
+      - SPLIT_CACHE_WINDOW_MIN=240
+    restart: unless-stopped
+```
+
+`/abs-library` must start with `/` in both places. The library volume and `ABS_LIBRARY_PATH_MAP` are optional, but without them the proxy downloads each book from Audiobookshelf before cutting it.
+
+See [docker-compose.yml.example](docker-compose.yml.example) for every option, including running without a reverse proxy.
+
+## 2. Start it and check the setup
+
 ```
 docker compose up -d
+docker exec audiobooks_green_proxy ls /abs-library
+docker logs audiobooks_green_proxy
 ```
 
-### Остановка
+The second command should list your books. The log should contain:
+
 ```
-docker compose down
+Audiobookshelf passthrough enabled. Upstream: http://audiobookshelf:80
+Splitting of large files is enabled. Cache: ./data/split_cache, kept for 240 min after a sync starts
 ```
 
-### Обновление
+## 3. Set up the watch app
+
+In the app settings in Garmin Connect, set both **Server** and **Your proxy** to the public address of the proxy, for example `https://absproxy.example.com`. The login and password are still those of your Audiobookshelf user, who needs permission to download.
+
+Use this address only for the watch app. The proxy answers 404 to everything the watch doesn't need, so other Audiobookshelf clients must keep using the real server address.
+
+## 4. Sync
+
+New books are split automatically. Books already on the watch keep their files: sync to save your progress, remove the book from the playlist, sync, add it back and sync again.
+
+# How splitting works
+
+- A file is split if it is at least 100 MB **or** 90 minutes long. MP3 files and AAC files (`.m4b`, `.m4a`, `.mp4`) are supported; anything else is sent whole.
+- Files are cut without re-encoding (`ffmpeg -c copy`), so the audio quality doesn't change. Your library is never modified.
+- The chapters cover the original timeline exactly, so progress keeps syncing with Audiobookshelf.
+- Next / previous track on the watch jumps between chapters.
+- The cut files are temporary. They take about as much disk space as the book and are deleted when the cache window ends.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SPLIT_ENABLED` | `false` | Turns splitting on |
+| `ABS_PASSTHROUGH` | `false` | Lets the store app use splitting; requires `SERVER_ENDPOINT` |
+| `SPLIT_ALWAYS` | same as `ABS_PASSTHROUGH` | Split even if the watch app didn't ask for it |
+| `SPLIT_MIN_FILE_MB` | `100` | Split files of at least this size |
+| `SPLIT_MIN_DURATION_MIN` | `90` | Split files of at least this length |
+| `SPLIT_MIN_SEGMENT_SEC` | `60` | Shorter chapters are merged into a neighbour |
+| `SPLIT_MAX_SEGMENT_MIN` | `0` | Cut longer chapters into parts (`0`: never) |
+| `SPLIT_FALLBACK_SEGMENT_MIN` | `30` | Length of the parts when a file has no chapters (`0`: leave whole) |
+| `SPLIT_MAX_SEGMENTS` | `80` | Maximum files per book; extra chapters are merged |
+| `SPLIT_CACHE_WINDOW_MIN` | `60` | How long the cut files are kept after a sync starts |
+| `SPLIT_CACHE_MAX_GB` | `20` | Cache size above which the oldest books are removed |
+| `SPLIT_CACHE_DIR` | `./data/split_cache` | Where the cut files are kept |
+| `SPLIT_FFMPEG_CONCURRENCY` | `2` | How many files are cut at the same time |
+| `ABS_LIBRARY_PATH_MAP` | not set | Read the library directly; separate several mappings with `;` |
+
+# Troubleshooting
+
+Follow the chapter downloads with:
+
+```
+docker logs -f audiobooks_green_proxy 2>&1 | grep chapter
+```
+
+- **`Mapped source ... not found, downloading instead`**: check the library volume and `ABS_LIBRARY_PATH_MAP`. If the path in the message starts with `/app/`, the leading `/` is missing in the mapping.
+- **`connection lost after ...`**: the connection dropped during a chapter. Keep the watch on its charger and close to the router.
+- **The watch says the sync is complete, but the book isn't**: the app skips chapters that fail to download. Sync again; only the missing ones are downloaded.
+- **Error `-101` on the watch**: too many requests are queued on the watch itself. Restart the watch and sync again.
+- **Updating the container interrupts downloads**: wait until the watch has finished syncing.
+
+# Updating
+
 ```
 docker compose pull
-docker compose down
 docker compose up -d
 docker image prune
 ```
 
-# Сборка docker image из исходников
+# Using it without splitting
+
+Leave `SPLIT_ENABLED` and `ABS_PASSTHROUGH` unset. In the watch app, set **Server** to your Audiobookshelf address and **Your proxy** to the address of this proxy.
+
+If `SERVER_ENDPOINT` is set, the proxy sends every request to that server, whatever address the watch app gives.
+
+# Building the image from source
 
 ```
 docker build -t audiobooks_green_proxy .
 ```
 
-Запускать также как в предыдущем пункте. Только в файле **docker-compose.yml** нужно заменть имя image на то, которое у вас в системе.
-Посмотреть имена image можно командой
-```
-docker image ls -a
-```
+Then use `audiobooks_green_proxy` as the image name in `docker-compose.yml`.
 
-# Запуск Python кода
+# Running the Python code
 
-### Установка и настройка виртуального окружения
+Splitting also requires `ffmpeg` on the `PATH` (the Docker image already contains it).
+
 ```
 python3 -m venv .venv
 source .venv/bin/activate
 pip install --upgrade pip
 pip install --upgrade -r requirements.txt
 mkdir data
-deactivate
 ```
 
-### Запуск
-Активация виртуального окружения
-```
-source .venv/bin/activate
-```
+Set the environment variables you need, for example a certificate if there is no reverse proxy:
 
-Установка переменных окружения (если это требуется)
 ```
 export SSL_CERT_FILE=./data/fullchain.pem
 export SSL_PRIVATE_KEY_FILE=./data/privkey.pem
 ```
 
-Запуск прокси
+Start the proxy:
+
 ```
-python3 books_proxy.py 
+python3 books_proxy.py
 ```
 
-# Разделение больших файлов на главы (опционально)
+## Tests
 
-Книги, состоящие из одного огромного файла (обычно один `.m4b`), медленно перематываются на часах и ненадёжно загружаются. Прокси может отдавать такие файлы на часы **по одному файлу на главу**:
+The tests also need `ffmpeg` and `ffprobe`; without them, most are skipped.
 
-- файлы режутся без перекодирования (`ffmpeg -c copy`), качество не меняется;
-- нарезанные файлы точно покрывают исходную шкалу времени, поэтому прогресс прослушивания по-прежнему синхронизируется с Audiobookshelf;
-- следующий / предыдущий трек на часах переключает главы;
-- файлы без глав режутся на части по `SPLIT_FALLBACK_SEGMENT_MIN` минут.
-
-Функция **выключена по умолчанию** и предназначена для тех, кто запускает **собственный** прокси: нарезка книг нагружает процессор и диск сервера. Чтобы включить:
-
-1. Установите `SPLIT_ENABLED=true` в `docker-compose.yml` (остальные параметры `SPLIT_*` описаны в [docker-compose.yml.example](docker-compose.yml.example)). В docker image ffmpeg уже есть; при запуске Python кода ffmpeg нужно установить самостоятельно.
-2. В приложении на часах укажите адрес своего прокси и включите **Разделять большие файлы**.
-3. Книги, список файлов которых уже есть на часах, не изменятся. Удалите такую книгу из плейлиста, синхронизируйте, добавьте обратно и синхронизируйте снова.
-
-Нарезанные файлы хранятся в `/app/data/split_cache` и удаляются через `SPLIT_CACHE_WINDOW_MIN` минут (по умолчанию 60) после начала синхронизации. Если прокси работает рядом с Audiobookshelf, `ABS_LIBRARY_PATH_MAP` позволяет читать библиотеку напрямую, не скачивая каждый исходный файл.
-
-## Приложение для часов из магазина Connect IQ (passthrough)
-
-Параметр **Разделять большие файлы** есть только в сборках приложения, которые его поддерживают. С версией из магазина главы тоже можно получить, если прокси будет выступать вместо Audiobookshelf:
-
-1. В `docker-compose.yml` установите `SPLIT_ENABLED=true`, `ABS_PASSTHROUGH=true` и `SERVER_ENDPOINT` (адрес Audiobookshelf, доступный из контейнера прокси, например `http://audiobookshelf:80`).
-2. В настройках приложения на часах укажите в поле **Сервер** адрес прокси (то же значение, что и в поле **Ваш прокси**).
-
-Прокси пересылает только те запросы, которые делает приложение на часах (вход, плейлисты, обложки, загрузка файлов, прогресс), а на всё остальное отвечает 404, поэтому другие клиенты Audiobookshelf не могут использовать адрес прокси.
-
-### Тесты
 ```
 pip install -r requirements.txt -r requirements-dev.txt
 python -m pytest tests
