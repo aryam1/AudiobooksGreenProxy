@@ -65,6 +65,8 @@ class SplitCache:
         self._locks = {}
         self._active = {}
         self._tasks = {}
+        # Mapped sources already reported as missing
+        self._missing = set()
 
     # *************************************************************************
     # Sync window and activity tracking
@@ -399,8 +401,15 @@ class SplitCache:
             if not local.is_relative_to(Path(local_prefix).resolve()):
                 continue
             if local.is_file():
+                self._missing.discard(local)
                 return local
-            logger.warning(f"Mapped source {local} not found, downloading instead")
+            # Checked for every segment, so report each file only once
+            if local not in self._missing:
+                self._missing.add(local)
+                logger.warning(
+                    f"Mapped source {local} not found, downloading instead. "
+                    "Check ABS_LIBRARY_PATH_MAP and the library volume"
+                )
         return None
 
     def _lock(self, key):

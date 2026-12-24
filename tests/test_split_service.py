@@ -182,6 +182,24 @@ def test_cleanup_partial_files(tmp_path):
     assert [p.name for p in folder.iterdir()] == ["0_1000.m4a"]
 
 
+def test_missing_mapped_source_is_reported_once(tmp_path, caplog):
+    library = tmp_path / "library"
+    cache = SplitCache(
+        SplitConfig(
+            cache_dir=str(tmp_path / "c"),
+            library_path_map=(("/audiobooks", str(library)),),
+        )
+    )
+    audio_file = {"metadata": {"path": "/audiobooks/book.m4b"}}
+    for _ in range(3):
+        assert cache._mapped_path(audio_file) is None
+    assert caplog.text.count("not found, downloading instead") == 1
+
+    library.mkdir()
+    (library / "book.m4b").write_bytes(b"x")
+    assert cache._mapped_path(audio_file) == (library / "book.m4b").resolve()
+
+
 def test_size_cap_purges_oldest_first(tmp_path):
     async def scenario():
         cache = SplitCache(
