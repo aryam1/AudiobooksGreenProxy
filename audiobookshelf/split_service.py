@@ -2,6 +2,7 @@
 
 import asyncio
 import functools
+import hashlib
 import logging
 import re
 import time
@@ -100,7 +101,9 @@ class SplitService:
     # *************************************************************************
     async def _ask(self, fetch, *args):
         """Answer of Audiobookshelf, remembered for _AUTH_TTL_SEC."""
-        key, now = (fetch.__name__, *args), time.monotonic()
+        # Hashed, so that tokens aren't kept in memory
+        key = hashlib.sha256(repr((fetch.__name__, *args)).encode()).hexdigest()
+        now = time.monotonic()
         expires, answer = self._answers.get(key, (0, None))
         if expires < now:
             answer = await fetch(*args)

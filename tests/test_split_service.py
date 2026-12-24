@@ -187,6 +187,19 @@ def test_segment_auth_and_validation(make_client):
     assert resp.status_code == 400
 
 
+def test_answers_are_remembered_without_the_token(make_client, fake_abs):
+    client, service = make_client()
+    before = len(fake_abs["hits"])
+    for _ in range(3):
+        assert _segment(client, "77_0_12500").status_code == 200
+    asked = fake_abs["hits"][before:]
+    assert asked.count("/api/me") == 1 and asked.count(f"/api/items/{BOOK}") == 1
+    assert len(service._answers) == 2
+    assert "good" not in repr(list(service._answers))
+    # another token doesn't get the remembered answer
+    assert _segment(client, "77_0_12500", token="bad").status_code == 401
+
+
 def test_stale_segment_id_is_still_served(make_client, tmp_path):
     # e.g. chapters edited in ABS after the watch stored its file list
     client, _ = make_client()
