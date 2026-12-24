@@ -24,6 +24,9 @@ logger = logging.getLogger(__name__)
 # How long a token's access to a book (and its download permission) is trusted
 # without asking Audiobookshelf again. Saves ~2 requests per chapter.
 _AUTH_TTL_SEC = 300
+# The watch app keeps the file list of a book in one storage value of up to
+# 32 KB. About this many files should still fit.
+_MANY_FILES = 200
 _MEDIA_TYPES = {".m4a": "audio/mp4", ".mp3": "audio/mpeg"}
 
 
@@ -170,6 +173,11 @@ class SplitService:
         item = await self.get_item(server, book_id, token)
         layout = chapter_split.build_layout(item, self.cfg, split=self.cfg.enabled)
         if chapter_split.has_segments(layout):
+            if prefetch and len(layout) > _MANY_FILES:
+                logger.warning(
+                    f"{book_title(item) or 'The book'} has {len(layout)} files. The watch "
+                    "may fail to store the list. If it does, set SPLIT_MAX_SEGMENTS"
+                )
             safe_name(book_id)
             self.cache.open_window(book_id)
             if prefetch and await self._can_download_quietly(server, token):

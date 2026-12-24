@@ -78,7 +78,9 @@ New books are split automatically. Books already on the watch keep their files: 
 
 # How splitting works
 
-- A file is split if it is at least 100 MB **or** 90 minutes long. MP3 files and AAC files (`.m4b`, `.m4a`, `.mp4`) are supported; anything else is sent whole.
+- A file with chapters, from Audiobookshelf or embedded, is split into them, whatever its size.
+- A file without chapters is cut into parts of about 25 MB if it is at least 100 MB **or** 90 minutes long. The cuts can fall in the middle of a sentence. To avoid that, add chapters to the book in Audiobookshelf, whose chapter editor can look them up.
+- MP3 files and AAC files (`.m4b`, `.m4a`, `.mp4`) are supported; anything else is sent whole.
 - Files are cut without re-encoding (`ffmpeg -c copy`), so the audio quality doesn't change. Your library is never modified.
 - The chapters cover the original timeline exactly, so progress keeps syncing with Audiobookshelf.
 - Next / previous track on the watch jumps between chapters.
@@ -89,12 +91,12 @@ New books are split automatically. Books already on the watch keep their files: 
 | `SPLIT_ENABLED` | `false` | Turns splitting on |
 | `ABS_PASSTHROUGH` | `false` | Lets the store app use splitting; requires `SERVER_ENDPOINT` |
 | `SPLIT_ALWAYS` | same as `ABS_PASSTHROUGH` | Split even if the watch app didn't ask for it |
-| `SPLIT_MIN_FILE_MB` | `100` | Split files of at least this size |
-| `SPLIT_MIN_DURATION_MIN` | `90` | Split files of at least this length |
+| `SPLIT_MIN_FILE_MB` | `100` | Files without chapters: split from this size |
+| `SPLIT_MIN_DURATION_MIN` | `90` | Files without chapters: split from this length |
+| `SPLIT_CHUNK_MB` | `25` | Files without chapters: size of the parts (`0`: leave whole) |
 | `SPLIT_MIN_SEGMENT_SEC` | `60` | Shorter chapters are merged into a neighbour |
 | `SPLIT_MAX_SEGMENT_MIN` | `0` | Cut longer chapters into parts (`0`: never) |
-| `SPLIT_FALLBACK_SEGMENT_MIN` | `30` | Length of the parts when a file has no chapters (`0`: leave whole) |
-| `SPLIT_MAX_SEGMENTS` | `80` | Maximum files per book; extra chapters are merged |
+| `SPLIT_MAX_SEGMENTS` | `0` | Maximum files per book; extra chapters are merged (`0`: no limit). The watch may be unable to store a list of more than about 200 files |
 | `SPLIT_CACHE_WINDOW_MIN` | `60` | How long the cut files are kept after a sync starts |
 | `SPLIT_CACHE_MAX_GB` | `20` | Cache size above which the oldest books are removed |
 | `SPLIT_CACHE_DIR` | `./data/split_cache` | Where the cut files are kept |
@@ -111,7 +113,6 @@ docker logs -f audiobooks_green_proxy 2>&1 | grep file
 
 - **`Mapped source ... not found, downloading instead`**: check the library volume and `ABS_LIBRARY_PATH_MAP`. If the path in the message starts with `/app/`, the leading `/` is missing in the mapping.
 - **`aborted after ...` or `requested again`**: the connection dropped during a file. Keep the watch on its charger and close to the router.
-- **Syncs of long books keep stopping**: try fewer, bigger files, for example `SPLIT_MAX_SEGMENTS=20`, or `SPLIT_ENABLED=false` to send whole files again. Re-add the book afterwards.
 - **The watch says the sync is complete, but the book isn't**: the app skips chapters that fail to download. Sync again; only the missing ones are downloaded.
 - **Error `-101` on the watch**: too many requests are queued on the watch itself. Restart the watch and sync again.
 - **Updating the container interrupts downloads**: wait until the watch has finished syncing.

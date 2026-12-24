@@ -72,8 +72,19 @@ def test_single_m4b_split_by_book_chapters():
     check_invariants(layout, 3600.4)
 
 
-def test_small_file_is_not_split():
+def test_small_file_with_chapters_is_split():
     book = item([audio_file("11", 1800, size_mb=40)], chapters((0, "A"), (900, "B")))
+    assert [e.title for e in build_layout(book, CFG)] == ["A", "B"]
+
+
+def test_book_with_one_file_per_chapter_is_left_alone():
+    files = [audio_file(str(i), 1500.3, size_mb=20, index=i) for i in range(1, 118)]
+    book = item(files, chapters(*((i * 1500.3, f"Chapter {i + 1}") for i in range(117))))
+    assert [e.kind for e in build_layout(book, CFG)] == ["file"] * 117
+
+
+def test_small_file_without_chapters_is_not_split():
+    book = item([audio_file("11", 1800, size_mb=40)], chapters((0, "A")))
     layout = build_layout(book, CFG)
     assert len(layout) == 1
     assert not layout[0].is_segment
@@ -92,20 +103,32 @@ def test_split_false_returns_plain_files():
     assert len(layout) == 1 and not layout[0].is_segment
 
 
-def test_chapterless_file_gets_fixed_parts():
+def test_chapterless_file_gets_equal_chunks():
     book = item([audio_file("11", 4 * 3600 + 10, size_mb=500)])
     layout = build_layout(book, CFG)
-    assert len(layout) == 8  # ~30 minute parts
+    assert len(layout) == 20  # 25 MB each
     assert [e.title for e in layout[:2]] == ["Part 1", "Part 2"]
     assert layout[0].filename == "001 Part 1.m4a"
     check_invariants(layout, 4 * 3600 + 10)
 
 
 def test_chapterless_file_left_whole_when_fallback_disabled():
-    cfg = SplitConfig(enabled=True, fallback_segment_min=0)
+    cfg = SplitConfig(enabled=True, chunk_mb=0)
     book = item([audio_file("11", 4 * 3600, size_mb=500)])
     layout = build_layout(book, cfg)
     assert len(layout) == 1 and not layout[0].is_segment
+
+
+def test_chunks_of_large_files_are_20_to_30_mb():
+    for size in range(100, 2000, 7):
+        layout = build_layout(item([audio_file("1", size * 60, size_mb=size)]), CFG)
+        assert 20 <= size / len(layout) <= 30
+
+
+def test_no_limit_on_the_number_of_chapters():
+    starts = [(i * 120.0, f"C{i}") for i in range(250)]
+    book = item([audio_file("1", 30000, size_mb=300)], chapters(*starts))
+    assert len(build_layout(book, CFG)) == 250
 
 
 def test_file_level_chapters_used_when_book_chapters_missing():

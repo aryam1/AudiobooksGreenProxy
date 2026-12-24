@@ -1,8 +1,7 @@
 """Builds the list of files a watch sees for a book.
 
-Large audio files are replaced by "segments": one entry per chapter (or per
-fixed-length part when the file has no chapters). Segments tile the original
-file exactly, so absolute positions in the book - and therefore playback
+Audio files are replaced by "segments": one entry per chapter, or equal parts
+if a large file has no chapters. Segments tile the original file exactly, so absolute positions in the book - and therefore playback
 progress stored in Audiobookshelf - are unchanged.
 
 Everything here is pure: input is the Audiobookshelf item JSON, output is a
@@ -242,16 +241,15 @@ def _plan_segments(plan, book_chapters, cfg):
     audio_file = plan.audio_file
     if plan.duration <= 0 or output_ext(audio_file) is None:
         return None
-    if not _is_large(audio_file, plan.duration, cfg):
-        return None
 
-    candidates = (
+    candidates = [
         lambda: _segments_from_chapters(book_chapters, plan.t0, plan.duration),
         lambda: _segments_from_chapters(
             _chapters(audio_file.get("chapters")), 0.0, plan.duration
         ),
-        lambda: _fixed_segments(plan.duration, cfg.fallback_segment_min * 60),
-    )
+    ]
+    if _is_large(audio_file, plan.duration, cfg):
+        candidates.append(lambda: _chunks(audio_file, plan.duration, cfg.chunk_mb))
     for candidate in candidates:
         segs = _merge_short(candidate(), cfg.min_segment_sec)
         if len(segs) >= 2:
@@ -295,6 +293,13 @@ def _segments_from_chapters(chapters, t0, duration):
         prev_start, prev_title = rel, title
     segs.append(_Seg(prev_start, duration, prev_title))
     return segs
+
+
+def _chunks(audio_file, duration, chunk_mb):
+    size = _number(_metadata(audio_file).get("size"))
+    if size <= 0:
+        return []
+    return _fixed_segments(duration, chunk_mb * 1024 * 1024 * duration / size)
 
 
 def _fixed_segments(duration, part_length):

@@ -45,17 +45,18 @@ class SplitConfig:
     enabled: bool = False
     # Split even when the client did not ask for it (split=1)
     always: bool = False
-    # A file is split if it reaches EITHER threshold
+    # A file with chapters is always split. One without is split if it reaches
+    # EITHER threshold
     min_file_mb: float = 100
     min_duration_min: float = 90
     # Chapters shorter than this are merged into a neighbour
     min_segment_sec: float = 60
     # If > 0, chapters longer than this are subdivided
     max_segment_min: float = 0
-    # Files without chapters are cut into parts of this length (0 = don't split)
-    fallback_segment_min: float = 30
-    # Upper bound of entries per book (the watch stores the whole list in one 32 KB value)
-    max_segments: int = 80
+    # Files without chapters are cut into parts of about this size (0 = don't split)
+    chunk_mb: float = 25
+    # Upper bound of entries per book (0 = none)
+    max_segments: int = 0
     cache_dir: str = "./data/split_cache"
     # A book's cache is removed this long after the sync that touched it started
     cache_window_min: float = 60
@@ -76,9 +77,7 @@ class SplitConfig:
             ),
             min_segment_sec=_env_float("SPLIT_MIN_SEGMENT_SEC", cls.min_segment_sec),
             max_segment_min=_env_float("SPLIT_MAX_SEGMENT_MIN", cls.max_segment_min),
-            fallback_segment_min=_env_float(
-                "SPLIT_FALLBACK_SEGMENT_MIN", cls.fallback_segment_min
-            ),
+            chunk_mb=_env_float("SPLIT_CHUNK_MB", cls.chunk_mb),
             max_segments=int(_env_float("SPLIT_MAX_SEGMENTS", cls.max_segments)),
             cache_dir=os.getenv("SPLIT_CACHE_DIR") or cls.cache_dir,
             cache_window_min=_env_float(

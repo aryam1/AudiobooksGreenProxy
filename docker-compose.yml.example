@@ -62,17 +62,18 @@ services:
       # - SPLIT_ENABLED=true
       # Split even if the watch app didn't ask for it
       # - SPLIT_ALWAYS=false
-      # A file is split if it is at least this big OR this long
+      # A file with chapters is always split into them. A file without chapters
+      # is split if it is at least this big OR this long
       # - SPLIT_MIN_FILE_MB=100
       # - SPLIT_MIN_DURATION_MIN=90
       # Chapters shorter than this are merged into a neighbour
       # - SPLIT_MIN_SEGMENT_SEC=60
       # Chapters longer than this are cut into parts (0 - never)
       # - SPLIT_MAX_SEGMENT_MIN=0
-      # Files without chapters are cut into parts of this length (0 - leave whole)
-      # - SPLIT_FALLBACK_SEGMENT_MIN=30
-      # Maximum number of files per book on the watch
-      # - SPLIT_MAX_SEGMENTS=80
+      # Files without chapters are cut into parts of about this size (0 - leave whole)
+      # - SPLIT_CHUNK_MB=25
+      # Maximum number of files per book on the watch (0 - no limit)
+      # - SPLIT_MAX_SEGMENTS=0
       # Cut files are deleted this many minutes after a sync started
       # - SPLIT_CACHE_WINDOW_MIN=60
       # Hard limit of the cache size
