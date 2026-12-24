@@ -2,10 +2,9 @@ import pytest
 
 from audiobookshelf.chapter_split import (
     build_layout,
+    entry_from_id,
     find_entry,
-    has_segments,
-    parse_segment_id,
-    segment_id,
+    is_segment_id,
 )
 from audiobookshelf.split_config import SplitConfig
 
@@ -80,7 +79,7 @@ def test_small_file_with_chapters_is_split():
 def test_book_with_one_file_per_chapter_is_left_alone():
     files = [audio_file(str(i), 1500.3, size_mb=20, index=i) for i in range(1, 118)]
     book = item(files, chapters(*((i * 1500.3, f"Chapter {i + 1}") for i in range(117))))
-    assert [e.kind for e in build_layout(book, CFG)] == ["file"] * 117
+    assert not any(e.is_segment for e in build_layout(book, CFG))
 
 
 def test_small_file_without_chapters_is_not_split():
@@ -170,7 +169,7 @@ def test_multi_file_book_with_one_large_file():
     )
     layout = build_layout(book, CFG)
 
-    assert [(e.kind, e.ino) for e in layout] == [
+    assert [("segment" if e.is_segment else "file", e.ino) for e in layout] == [
         ("file", "1"),
         ("segment", "2"),
         ("segment", "2"),
@@ -204,7 +203,7 @@ def test_unsupported_formats_are_never_split():
     flac = audio_file("1", 4 * 3600, size_mb=900, ext=".flac", codec="flac")
     alac = audio_file("2", 4 * 3600, size_mb=900, ext=".m4b", codec="alac", index=2)
     layout = build_layout(item([flac, alac]), CFG)
-    assert [e.kind for e in layout] == ["file", "file"]
+    assert [e.is_segment for e in layout] == [False, False]
 
 
 def test_mp3_is_split_to_mp3():
@@ -245,15 +244,18 @@ def test_rounding_drift_bounded_over_many_files():
     assert sum(e.duration for e in layout) == round(61.49 * 200)
 
 
-def test_segment_id_roundtrip_and_lookup():
-    assert parse_segment_id(segment_id("123", 0, 4500)) == ("123", 0, 4500)
-    assert parse_segment_id("123") is None
-    assert parse_segment_id("../x_1_2") is None
+def test_segment_ids():
+    assert is_segment_id("9_0_4500")
+    assert not is_segment_id("123") and not is_segment_id("../x_1_2")
     book = item([audio_file("9", 3600, size_mb=300)], chapters((0, "A"), (1800, "B")))
     layout = build_layout(book, CFG)
-    assert has_segments(layout)
     assert find_entry(layout, "9_1800000_3600000").title == "B"
     assert find_entry(layout, "9_1_2") is None
+    # not in the layout, but still a valid cut
+    entry = entry_from_id(book, "9_1900000_2000000")
+    assert (entry.id, entry.title, entry.filename) == ("9_1900000_2000000", "B", "B.m4a")
+    for bad in ("8_0_1000", "9_5_5", "9_0_9999999"):
+        assert entry_from_id(book, bad) is None
 
 
 def test_garbage_input_does_not_crash():

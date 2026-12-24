@@ -1,45 +1,15 @@
 import logging
 import os
 import shutil
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 
 logger = logging.getLogger(__name__)
 
 
-def _env_bool(name, default):
-    value = os.getenv(name)
-    if value is None or value.strip() == "":
-        return default
-    return value.strip().lower() in ["true", "1", "yes"]
-
-
-def _env_float(name, default):
-    value = os.getenv(name)
-    if value is None or value.strip() == "":
-        return default
-    try:
-        return float(value)
-    except ValueError:
-        logger.warning(f"{name}={value!r} is not a number, using {default}")
-        return default
-
-
-def _parse_path_map(value):
-    # "/audiobooks:/abs-library;/podcasts:/abs-podcasts" -> ((abs_prefix, local_prefix), ...)
-    result = []
-    for pair in (value or "").split(";"):
-        if ":" not in pair:
-            continue
-        abs_prefix, local_prefix = pair.split(":", 1)
-        abs_prefix = abs_prefix.strip().rstrip("/")
-        local_prefix = local_prefix.strip().rstrip("/")
-        if abs_prefix and local_prefix:
-            result.append((abs_prefix, local_prefix))
-    return tuple(result)
-
-
 @dataclass(frozen=True)
 class SplitConfig:
+    """Settings, read from the environment variables in _VARIABLES."""
+
     # Master switch. Off by default so public proxies never do the heavy
     # lifting unless their operator opts in.
     enabled: bool = False
@@ -58,39 +28,25 @@ class SplitConfig:
     # Upper bound of entries per book (0 = none)
     max_segments: int = 0
     cache_dir: str = "./data/split_cache"
-    # A book's cache is removed this long after the sync that touched it started
+    # Cut files are removed when a book hasn't been used for this long
     cache_window_min: float = 60
     cache_max_gb: float = 20
     ffmpeg_concurrency: int = 2
     ffmpeg_path: str = "ffmpeg"
+    # ((path in Audiobookshelf, path here), ...)
     library_path_map: tuple = ()
 
     @classmethod
     def from_env(cls):
-        cfg = cls(
-            enabled=_env_bool("SPLIT_ENABLED", cls.enabled),
+        values = {f.name: _read(_VARIABLES[f.name], f.type, f.default) for f in fields(cls)}
+        if not os.getenv("SPLIT_ALWAYS"):
             # The store app never sends split=1, so the passthrough implies it
-            always=_env_bool("SPLIT_ALWAYS", _env_bool("ABS_PASSTHROUGH", cls.always)),
-            min_file_mb=_env_float("SPLIT_MIN_FILE_MB", cls.min_file_mb),
-            min_duration_min=_env_float(
-                "SPLIT_MIN_DURATION_MIN", cls.min_duration_min
-            ),
-            min_segment_sec=_env_float("SPLIT_MIN_SEGMENT_SEC", cls.min_segment_sec),
-            max_segment_min=_env_float("SPLIT_MAX_SEGMENT_MIN", cls.max_segment_min),
-            chunk_mb=_env_float("SPLIT_CHUNK_MB", cls.chunk_mb),
-            max_segments=int(_env_float("SPLIT_MAX_SEGMENTS", cls.max_segments)),
-            cache_dir=os.getenv("SPLIT_CACHE_DIR") or cls.cache_dir,
-            cache_window_min=_env_float(
-                "SPLIT_CACHE_WINDOW_MIN", cls.cache_window_min
-            ),
-            cache_max_gb=_env_float("SPLIT_CACHE_MAX_GB", cls.cache_max_gb),
-            ffmpeg_concurrency=max(
-                1, int(_env_float("SPLIT_FFMPEG_CONCURRENCY", cls.ffmpeg_concurrency))
-            ),
-            ffmpeg_path=os.getenv("FFMPEG_PATH") or cls.ffmpeg_path,
-            library_path_map=_parse_path_map(os.getenv("ABS_LIBRARY_PATH_MAP")),
-        )
-        return cfg.check_ffmpeg()
+            values["always"] = _read("ABS_PASSTHROUGH", bool, False)
+        if values["library_path_map"] and not os.getenv("SERVER_ENDPOINT"):
+            # Anyone could name a server of their own that "contains" our files
+            logger.error("ABS_LIBRARY_PATH_MAP is ignored: it requires SERVER_ENDPOINT")
+            values["library_path_map"] = ()
+        return cls(**values).check_ffmpeg()
 
     def check_ffmpeg(self):
         if self.enabled and shutil.which(self.ffmpeg_path) is None:
@@ -100,3 +56,25 @@ class SplitConfig:
             )
             return replace(self, enabled=False)
         return self
+
+
+_VARIABLES = {f.name: f"SPLIT_{f.name.upper()}" for f in fields(SplitConfig)}
+_VARIABLES.update(ffmpeg_path="FFMPEG_PATH", library_path_map="ABS_LIBRARY_PATH_MAP")
+
+
+def _read(name, kind, default):
+    value = os.getenv(name, "").strip()
+    if not value:
+        return default
+    if kind is bool:
+        return value.lower() in ("true", "1", "yes")
+    if kind is tuple:
+        # "/audiobooks:/abs-library;/podcasts:/abs-podcasts"
+        pairs = [pair.split(":", 1) for pair in value.split(";") if ":" in pair]
+        pairs = [(a.strip().rstrip("/"), b.strip().rstrip("/")) for a, b in pairs]
+        return tuple((a, b) for a, b in pairs if a and b)
+    try:
+        return int(float(value)) if kind is int else kind(value)
+    except ValueError:
+        logger.warning(f"{name}={value!r} is not a number, using {default}")
+        return default

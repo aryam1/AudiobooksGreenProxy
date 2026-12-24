@@ -20,7 +20,7 @@ from fastapi.responses import StreamingResponse
 
 import audiobookshelf.redused_api as abs_api
 import audiobookshelf.split_service as split_api
-from audiobookshelf.chapter_split import parse_segment_id
+from audiobookshelf.chapter_split import is_segment_id
 
 logger = logging.getLogger(__name__)
 
@@ -139,7 +139,7 @@ async def download(
     item_id: str, file_id: str, request: Request, authorization: str = Header(None)
 ):
     # Real ABS inos are plain numbers, segment ids are {ino}_{startMs}_{endMs}
-    if parse_segment_id(file_id) is not None:
+    if is_segment_id(file_id):
         return await split_api.split_service.serve_segment(
             "", item_id, file_id, _token(authorization)
         )
@@ -154,27 +154,11 @@ async def download(
 
 
 @router.post("/login")
-async def login(request: Request):
-    return await forward(request)
-
-
 @router.get("/api/playlists")
-async def playlists(request: Request):
-    return await forward(request)
-
-
 @router.get("/api/playlists/{playlist_id}")
-async def playlist(request: Request):
-    return await forward(request)
-
-
 @router.get("/api/items/{item_id}/cover")
-async def cover(request: Request):
-    return await forward(request)
-
-
 @router.get("/api/me/progress/{item_id}")
-async def progress(request: Request):
+async def pass_through(request: Request):
     return await forward(request)
 
 

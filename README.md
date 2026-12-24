@@ -63,7 +63,7 @@ The second command should list your books. The log should contain:
 
 ```
 Audiobookshelf passthrough enabled. Upstream: http://audiobookshelf:80
-Splitting of large files is enabled. Cache: ./data/split_cache, kept for 240 min after a sync starts
+Splitting of large files is enabled. Cache: ./data/split_cache, kept for 240 min after the last use
 ```
 
 ## 3. Set up the watch app
@@ -84,7 +84,7 @@ New books are split automatically. Books already on the watch keep their files: 
 - Files are cut without re-encoding (`ffmpeg -c copy`), so the audio quality doesn't change. Your library is never modified.
 - The chapters cover the original timeline exactly, so progress keeps syncing with Audiobookshelf.
 - Next / previous track on the watch jumps between chapters.
-- The cut files are temporary. They take about as much disk space as the book and are deleted when the cache window ends.
+- The cut files are temporary. They take about as much disk space as the book and are deleted when the book hasn't been used for a while.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -97,11 +97,11 @@ New books are split automatically. Books already on the watch keep their files: 
 | `SPLIT_MIN_SEGMENT_SEC` | `60` | Shorter chapters are merged into a neighbour |
 | `SPLIT_MAX_SEGMENT_MIN` | `0` | Cut longer chapters into parts (`0`: never) |
 | `SPLIT_MAX_SEGMENTS` | `0` | Maximum files per book; extra chapters are merged (`0`: no limit). The watch may be unable to store a list of more than about 200 files |
-| `SPLIT_CACHE_WINDOW_MIN` | `60` | How long the cut files are kept after a sync starts |
+| `SPLIT_CACHE_WINDOW_MIN` | `60` | How long the cut files of a book are kept after they were last used |
 | `SPLIT_CACHE_MAX_GB` | `20` | Cache size above which the oldest books are removed |
 | `SPLIT_CACHE_DIR` | `./data/split_cache` | Where the cut files are kept |
 | `SPLIT_FFMPEG_CONCURRENCY` | `2` | How many files are cut at the same time |
-| `ABS_LIBRARY_PATH_MAP` | not set | Read the library directly; separate several mappings with `;` |
+| `ABS_LIBRARY_PATH_MAP` | not set | Read the library directly; requires `SERVER_ENDPOINT`; separate several mappings with `;` |
 
 # Troubleshooting
 

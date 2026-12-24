@@ -1,464 +1,202 @@
-"""Disk cache of cut segments.
+"""Cuts segments out of audio files and keeps them on disk for a while.
 
-Layout on disk:
-    {cache_dir}/{book_id}/.sync_started                   sync window start (unix time)
-    {cache_dir}/{book_id}/{ino}-{size}-{mtimeMs}/source.m4b  transient copy of the source
-    {cache_dir}/{book_id}/{ino}-{size}-{mtimeMs}/{startMs}_{endMs}.m4a
+    {cache_dir}/{book}/{ino}-{size}-{mtimeMs}/{startMs}_{endMs}.m4a
+    {cache_dir}/{book}/{ino}-{size}-{mtimeMs}/source     (only while cutting)
 
-A book's directory is removed SPLIT_CACHE_WINDOW_MIN after the first request
-of a sync, but never while a request or a background job is using it.
+The modification time of a book's folder is the last time the book was used.
 """
 
 import asyncio
-import contextlib
+import hashlib
 import logging
 import os
 import re
 import shutil
 import time
+from collections import defaultdict
+from dataclasses import dataclass
 from pathlib import Path
 
 import aiohttp
 from fastapi import HTTPException
 from fastapi.responses import FileResponse
 
-from audiobookshelf.chapter_split import audio_file_by_ino
+import audiobookshelf.redused_api as abs_api
+from audiobookshelf.chapter_split import file_metadata
 
 logger = logging.getLogger(__name__)
 
-_SAFE_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
-_SAFE_EXT = re.compile(r"^\.[a-z0-9]{1,5}$")
-_WINDOW_FILE = ".sync_started"
-_PARTIAL_SUFFIXES = (".part", ".tmp")
 # Free space needed before fetching a source: the source itself plus its segments
 _DISK_HEADROOM = 2.2
-_CHUNK = 1024 * 1024
+# The size limit never removes a book that was used this recently
+_IN_USE_SEC = 600
 
 
 def safe_name(value):
-    value = str(value)
-    if not _SAFE_NAME.match(value) or value in [".", ".."]:
+    if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}", str(value)):
         raise HTTPException(status_code=400, detail="Invalid identifier")
-    return value
+    return str(value)
+
+
+@dataclass(frozen=True)
+class Book:
+    """A book and what it takes to download its files from Audiobookshelf."""
+
+    id: str
+    item: dict
+    server_url: str
+    token: str
+
+    @property
+    def folder(self):
+        # Ids are only unique per server
+        server = hashlib.sha256(self.server_url.encode()).hexdigest()[:8]
+        return f"{safe_name(self.id)}-{server}"
+
+    @property
+    def info(self):
+        return abs_api.get_book_info(self.item)
+
+    @property
+    def name(self):
+        """For the log."""
+        return '"' + " ".join(self.info["title"].split()) + '"'
 
 
 class TrackedFileResponse(FileResponse):
-    """FileResponse that reports when sending has finished, failed or was aborted.
+    """FileResponse that calls on_report(sent_bytes, complete) at the end."""
 
-    on_report(sent_bytes, complete, seconds) is called before on_finish.
-    """
-
-    def __init__(self, *args, on_finish, on_report=None, **kwargs):
+    def __init__(self, *args, on_report, **kwargs):
         super().__init__(*args, **kwargs)
-        self._on_finish = on_finish
         self._on_report = on_report
 
     async def __call__(self, scope, receive, send):
-        started = time.monotonic()
-        sent = 0
-        complete = False
-        lost_at = None
+        sent, complete, lost = 0, False, False
 
         async def counting_send(message):
             nonlocal sent, complete
-            if message["type"] == "http.response.body":
-                if not message.get("more_body"):
-                    complete = True
-                await send(message)
+            if message["type"] == "http.response.body" and not lost:
+                complete = not message.get("more_body")
                 sent += len(message.get("body", b""))
-            else:
-                await send(message)
+            await send(message)
 
         async def watch_disconnect():
             # The server silently ignores writes to a closed connection, so
             # this is the only way to notice that the client has gone
-            nonlocal lost_at
+            nonlocal lost
             while (await receive())["type"] != "http.disconnect":
                 pass
-            if not complete:
-                lost_at = sent
+            lost = True
 
         watcher = asyncio.create_task(watch_disconnect())
         try:
             await super().__call__(scope, receive, counting_send)
         finally:
             watcher.cancel()
-            try:
-                if self._on_report is not None:
-                    self._on_report(
-                        sent if lost_at is None else lost_at,
-                        complete and lost_at is None,
-                        time.monotonic() - started,
-                    )
-            finally:
-                await self._on_finish()
+            self._on_report(sent, complete)
 
 
 class SplitCache:
     def __init__(self, cfg):
         self.cfg = cfg
         self.root = Path(cfg.cache_dir)
-        self.window_sec = cfg.cache_window_min * 60
-        self._semaphore = asyncio.Semaphore(cfg.ffmpeg_concurrency)
-        self._locks = {}
-        self._active = {}
+        self._semaphore = asyncio.Semaphore(max(1, cfg.ffmpeg_concurrency))
+        self._locks = defaultdict(asyncio.Lock)  # by path of the file being made
         self._tasks = {}
-        # Mapped sources already reported as missing
-        self._missing = set()
-        # Book titles for the log
-        self._titles = {}
+        self._missing = set()  # mapped sources already reported as missing
 
     # *************************************************************************
-    # Sync window and activity tracking
+    # Segments
 
-    def open_window(self, book_id):
-        """Start the sync window of a book unless one is already running.
+    def prepare(self, book, layout):
+        """Cut every segment of the book in the background.
 
-        Requests inside a window don't extend it. A request after the window
-        has expired starts a new one (that is a new sync).
+        Detached from the request that started it, so a watch giving up on a
+        slow response doesn't lose work.
         """
-        started = self.window_started(book_id)
-        now = time.time()
-        if started is not None and now - started < self.window_sec:
-            return
-        book_dir = self._book_dir(book_id)
-        book_dir.mkdir(parents=True, exist_ok=True)
-        (book_dir / _WINDOW_FILE).write_text(str(now))
-        logger.debug(f"Sync window opened for the book {book_id}")
-
-    def window_started(self, book_id):
-        try:
-            return float((self._book_dir(book_id) / _WINDOW_FILE).read_text())
-        except (OSError, ValueError):
-            return None
-
-    def window_expired(self, book_id):
-        started = self.window_started(book_id)
-        return started is None or time.time() - started >= self.window_sec
-
-    def enter(self, book_id):
-        self._active[book_id] = self._active.get(book_id, 0) + 1
-
-    async def leave(self, book_id):
-        count = self._active.get(book_id, 1) - 1
-        if count > 0:
-            self._active[book_id] = count
-            return
-        self._active.pop(book_id, None)
-        # The window ran out while the book was in use: purge right away
-        if self._book_dir(book_id).exists() and self.window_expired(book_id):
-            await self._purge_book(book_id, "sync window expired")
-
-    @contextlib.asynccontextmanager
-    async def activity(self, book_id):
-        self.enter(book_id)
-        try:
-            yield
-        finally:
-            await self.leave(book_id)
-
-    # *************************************************************************
-    # Purging
-
-    async def purge_loop(self):
-        interval = max(10.0, min(300.0, self.window_sec / 4))
-        while True:
-            try:
-                await self.purge_expired()
-            except Exception:
-                logger.exception("Failed to purge the split cache")
-            await asyncio.sleep(interval)
-
-    async def purge_expired(self):
-        for book_id in self._cached_books():
-            if not self._active.get(book_id) and self.window_expired(book_id):
-                await self._purge_book(book_id, "sync window expired")
-        await self._enforce_size_cap()
-
-    async def _enforce_size_cap(self):
-        max_bytes = self.cfg.cache_max_gb * 1024**3
-        if max_bytes <= 0:
-            return
-        sizes = {
-            book_id: await asyncio.to_thread(_dir_size, self.root / book_id)
-            for book_id in self._cached_books()
-        }
-        total = sum(sizes.values())
-        # Oldest sync first
-        candidates = sorted(
-            (b for b in sizes if not self._active.get(b)),
-            key=lambda b: self.window_started(b) or 0,
-        )
-        for book_id in candidates:
-            if total <= max_bytes:
-                break
-            await self._purge_book(book_id, "cache size limit reached")
-            total -= sizes[book_id]
-
-    async def _purge_book(self, book_id, reason):
-        await asyncio.to_thread(shutil.rmtree, self.root / book_id, True)
-        for key in [key for key in self._locks if key[0] == book_id]:
-            del self._locks[key]
-        logger.info(f"Split cache of {self._name(book_id)} removed: {reason}")
-
-    def cleanup_partial_files(self):
-        if not self.root.exists():
-            return
-        for path in self.root.rglob("*"):
-            if path.is_file() and path.suffix in _PARTIAL_SUFFIXES:
-                path.unlink(missing_ok=True)
-                logger.info(f"Removed an unfinished file: {path}")
-
-    def _cached_books(self):
-        if not self.root.exists():
-            return []
-        return [
-            path.name
-            for path in self.root.iterdir()
-            if path.is_dir() and _SAFE_NAME.match(path.name)
-        ]
-
-    # *************************************************************************
-    # Background preparation
-
-    def schedule_prepare(self, server_url, book_id, item, layout, token):
-        """Fetch the source and cut every segment of the book in the background.
-
-        Runs once per book at a time and is detached from the request that
-        started it, so a watch giving up on a slow response doesn't lose work.
-        """
-        self._titles[book_id] = book_title(item)
-        running = self._tasks.get(book_id)
-        if running is not None and not running.done():
-            return
-        task = asyncio.create_task(
-            self._prepare(server_url, book_id, item, layout, token)
-        )
-        self._tasks[book_id] = task
-        task.add_done_callback(lambda t: self._forget_task(book_id, t))
-
-    def _forget_task(self, book_id, task):
-        if self._tasks.get(book_id) is task:
-            del self._tasks[book_id]
-
-    async def _prepare(self, server_url, book_id, item, layout, token):
         segments = [entry for entry in layout if entry.is_segment]
-        async with self.activity(book_id):
-            try:
-                started = time.monotonic()
-                missing = [
-                    entry
-                    for entry in segments
-                    if not self._segment_path(
-                        book_id, audio_file_by_ino(item, entry.ino), entry
-                    ).exists()
-                ]
-                for entry in segments:
-                    await self.ensure_segment(server_url, book_id, item, entry, token)
-                await self._drop_sources(book_id, item, segments)
-                # Runs again for every chapter the watch downloads: stay quiet
-                # when everything was already cut
-                if missing:
-                    logger.info(
-                        f"{self._name(book_id)} is ready: {len(segments)} segments "
-                        f"in {time.monotonic() - started:.1f} s"
-                    )
-            except HTTPException as e:
-                logger.error(f"Failed to prepare {self._name(book_id)}: {e.detail}")
-            except Exception:
-                logger.exception(f"Failed to prepare {self._name(book_id)}")
+        if book.folder in self._tasks or all(self._path(book, s).exists() for s in segments):
+            return
+        task = asyncio.create_task(self._prepare(book, segments))
+        self._tasks[book.folder] = task
+        task.add_done_callback(lambda _: self._tasks.pop(book.folder, None))
 
-    async def _drop_sources(self, book_id, item, segments):
-        # Once every segment exists the source copy is dead weight
-        for ino in {entry.ino for entry in segments}:
-            audio_file = audio_file_by_ino(item, ino)
-            if audio_file is None or self._mapped_path(audio_file) is not None:
-                continue
-            source = self._source_path(book_id, audio_file)
-            async with self._lock((book_id, "source", str(source))):
+    async def _prepare(self, book, segments):
+        started = time.monotonic()
+        try:
+            for segment in segments:
+                await self.ensure_segment(book, segment)
+            for source in (self.root / book.folder).glob("*/source"):
                 source.unlink(missing_ok=True)
+        except Exception as e:
+            logger.error(f"Failed to prepare {book.name}: {getattr(e, 'detail', '') or repr(e)}")
+        else:
+            seconds = time.monotonic() - started
+            logger.info(f"{book.name} is ready: {len(segments)} segments in {seconds:.1f} s")
 
-    async def stop(self):
-        tasks = list(self._tasks.values())
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-
-    # *************************************************************************
-    # Segments and sources
-
-    async def ensure_segment(self, server_url, book_id, item, entry, token):
-        audio_file = audio_file_by_ino(item, entry.ino)
-        if audio_file is None:
-            raise HTTPException(status_code=404, detail="File not found in the book")
-        if entry.ext not in [".m4a", ".mp3"]:
-            raise HTTPException(status_code=400, detail="Unsupported segment format")
-        target = self._segment_path(book_id, audio_file, entry)
-        async with self._lock((book_id, "segment", str(target))):
-            if target.exists():
-                return target
-            source = await self.ensure_source(server_url, book_id, audio_file, token)
-            partial = target.with_name(target.name + ".tmp")
-            async with self._semaphore:
-                await self._cut(source, partial, entry, item)
-            os.replace(partial, target)
+    async def ensure_segment(self, book, segment):
+        """Path of the cut file, which is made if necessary."""
+        target = self._path(book, segment)
+        async with self._locks[target]:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.utime(self.root / book.folder)
+            if not target.exists():
+                source = self._library_file(segment.audio_file)
+                if source is None:
+                    source = await self._fetch(book, segment.audio_file, target.parent / "source")
+                partial = target.with_suffix(".part")
+                async with self._semaphore:
+                    await self._cut(source, partial, segment, book.info)
+                os.replace(partial, target)
         return target
 
-    async def ensure_source(self, server_url, book_id, audio_file, token):
-        mapped = self._mapped_path(audio_file)
-        if mapped is not None:
-            return mapped
-        source = self._source_path(book_id, audio_file)
-        async with self._lock((book_id, "source", str(source))):
-            if source.exists():
-                return source
-            source.parent.mkdir(parents=True, exist_ok=True)
-            size = _int(_metadata(audio_file).get("size"))
-            free = shutil.disk_usage(source.parent).free
-            if size and free < size * _DISK_HEADROOM:
-                raise HTTPException(
-                    status_code=507, detail="Not enough disk space on the proxy"
-                )
-            url = f"{server_url}/api/items/{book_id}/file/{audio_file.get('ino')}/download"
-            partial = source.with_name(source.name + ".part")
-            try:
-                await self._download(url, token, partial, size)
-            except BaseException:
-                partial.unlink(missing_ok=True)
-                raise
-            os.replace(partial, source)
-        return source
+    def _path(self, book, segment):
+        # The folder changes whenever the source file does
+        metadata = file_metadata(segment.audio_file)
+        key = f"{segment.ino}-{metadata.get('size')}-{metadata.get('mtimeMs')}"
+        name = f"{segment.start_ms}_{segment.end_ms}{segment.ext}"
+        return self.root / book.folder / safe_name(key) / name
 
-    async def _download(self, url, token, target, expected_size):
-        started = time.monotonic()
-        timeout = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=300)
-        headers = {"Authorization": f"Bearer {token}"}
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            try:
-                async with session.get(url, headers=headers) as resp:
-                    if resp.status != 200:
-                        body = (await resp.content.read(2000)).decode("utf-8", "replace")
-                        if resp.status == 204:
-                            body = "Audiobookshelf answered 204 (X-Accel-Redirect?). Use ABS_LIBRARY_PATH_MAP"
-                        raise HTTPException(
-                            status_code=resp.status if resp.status >= 400 else 502,
-                            detail=f"Failed to fetch the source file: {body}",
-                        )
-                    with open(target, "wb") as file:
-                        async for chunk in resp.content.iter_chunked(_CHUNK):
-                            await asyncio.to_thread(file.write, chunk)
-            except aiohttp.ClientError as e:
-                raise HTTPException(
-                    status_code=502,
-                    detail=f"Network error while fetching the source file: {e}",
-                )
-        written = target.stat().st_size
-        if expected_size and written != expected_size:
-            raise HTTPException(
-                status_code=502,
-                detail=f"Source file is incomplete: {written} of {expected_size} bytes",
-            )
-        logger.info(
-            f"Source fetched: {written / 1048576:.1f} MB in {time.monotonic() - started:.1f} s"
-        )
-
-    async def _cut(self, source, target, entry, item):
-        metadata = (item.get("media") or {}).get("metadata") or {}
-        authors = metadata.get("authors") or []
-        artist = authors[0].get("name", "") if authors and isinstance(authors[0], dict) else ""
-        args = [
-            self.cfg.ffmpeg_path,
-            "-nostdin",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-ss",
-            f"{entry.start_ms / 1000:.3f}",
-            "-i",
-            str(source),
-            "-t",
-            f"{(entry.end_ms - entry.start_ms) / 1000:.3f}",
+    async def _cut(self, source, target, segment, info):
+        tags = {"title": segment.title, "album": info["title"], "artist": info["author"]}
+        if segment.total:
+            tags["track"] = f"{segment.number}/{segment.total}"
+        process = await asyncio.create_subprocess_exec(
+            self.cfg.ffmpeg_path, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+            "-ss", f"{segment.start_ms / 1000:.3f}",
+            "-i", str(source),
+            "-t", f"{(segment.end_ms - segment.start_ms) / 1000:.3f}",
             # audio only: drops the cover (the watch sets album art itself)
             # and the chapter text track
-            "-map",
-            "0:a:0",
-            "-c",
-            "copy",
-            "-map_metadata",
-            "-1",
-            "-map_chapters",
-            "-1",
-            "-metadata",
-            f"title={entry.title}",
-            "-metadata",
-            f"album={metadata.get('title') or ''}",
-            "-metadata",
-            f"artist={artist}",
-        ]
-        if entry.total:
-            args += ["-metadata", f"track={entry.number}/{entry.total}"]
-        if entry.ext == ".m4a":
-            args += ["-movflags", "+faststart", "-f", "mp4"]
-        else:
-            args += ["-f", "mp3"]
-        args.append(str(target))
-
-        process = await asyncio.create_subprocess_exec(
-            *args, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE
-        )
+            "-map", "0:a:0", "-c", "copy", "-map_metadata", "-1", "-map_chapters", "-1",
+            *(arg for tag, value in tags.items() for arg in ("-metadata", f"{tag}={value}")),
+            *(["-movflags", "+faststart", "-f", "mp4"] if segment.ext == ".m4a" else ["-f", "mp3"]),
+            str(target),
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )  # fmt: skip
         try:
             _, stderr = await process.communicate()
-        except BaseException:
-            with contextlib.suppress(ProcessLookupError):
+        finally:
+            if process.returncode is None:  # cancelled
                 process.kill()
-            target.unlink(missing_ok=True)
-            raise
         if process.returncode != 0:
-            target.unlink(missing_ok=True)
             message = stderr.decode("utf-8", "replace").strip()[-500:]
             raise HTTPException(status_code=500, detail=f"ffmpeg failed: {message}")
 
-    def _name(self, book_id):
-        return self._titles.get(book_id) or f"The book {book_id}"
-
     # *************************************************************************
-    # Paths
+    # Source files
 
-    def _book_dir(self, book_id):
-        return self.root / safe_name(book_id)
-
-    def _source_dir(self, book_id, audio_file):
-        metadata = _metadata(audio_file)
-        key = "-".join(
-            [
-                safe_name(audio_file.get("ino")),
-                str(_int(metadata.get("size"))),
-                str(_int(metadata.get("mtimeMs"))),
-            ]
-        )
-        return self._book_dir(book_id) / key
-
-    def _segment_path(self, book_id, audio_file, entry):
-        name = f"{entry.start_ms}_{entry.end_ms}{entry.ext}"
-        return self._source_dir(book_id, audio_file) / name
-
-    def _source_path(self, book_id, audio_file):
-        ext = (_metadata(audio_file).get("ext") or "").lower()
-        if not _SAFE_EXT.match(ext):
-            ext = ".bin"
-        return self._source_dir(book_id, audio_file) / f"source{ext}"
-
-    def _mapped_path(self, audio_file):
-        path = _metadata(audio_file).get("path") or ""
+    def _library_file(self, audio_file):
+        """The source file in the mounted library (ABS_LIBRARY_PATH_MAP), if any."""
+        path = file_metadata(audio_file).get("path") or ""
         for abs_prefix, local_prefix in self.cfg.library_path_map:
-            if path != abs_prefix and not path.startswith(abs_prefix + "/"):
+            if not path.startswith(abs_prefix + "/"):
                 continue
             local = Path(local_prefix + path[len(abs_prefix) :]).resolve()
             if not local.is_relative_to(Path(local_prefix).resolve()):
                 continue
             if local.is_file():
-                self._missing.discard(local)
                 return local
             # Checked for every segment, so report each file only once
             if local not in self._missing:
@@ -469,34 +207,80 @@ class SplitCache:
                 )
         return None
 
-    def _lock(self, key):
-        lock = self._locks.get(key)
-        if lock is None:
-            lock = self._locks[key] = asyncio.Lock()
-        return lock
+    async def _fetch(self, book, audio_file, target):
+        """Download the source file from Audiobookshelf."""
+        async with self._locks[target]:
+            if target.exists():
+                return target
+            size = file_metadata(audio_file).get("size") or 0
+            if shutil.disk_usage(target.parent).free < size * _DISK_HEADROOM:
+                raise HTTPException(status_code=507, detail="Not enough disk space on the proxy")
+            started = time.monotonic()
+            partial = target.with_suffix(".part")
+            url = f"{book.server_url}/api/items/{book.id}/file/{audio_file['ino']}/download"
+            try:
+                async with aiohttp.request(
+                    "GET",
+                    url,
+                    headers={"Authorization": f"Bearer {book.token}"},
+                    timeout=aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=300),
+                ) as resp:
+                    if resp.status != 200:
+                        # 204: Audiobookshelf leaves the file to nginx (X-Accel-Redirect)
+                        hint = ". Use ABS_LIBRARY_PATH_MAP" if resp.status == 204 else ""
+                        raise HTTPException(
+                            status_code=resp.status if resp.status >= 400 else 502,
+                            detail=f"Audiobookshelf answered {resp.status} for the source file{hint}",
+                        )
+                    with open(partial, "wb") as file:
+                        async for chunk in resp.content.iter_chunked(1024 * 1024):
+                            await asyncio.to_thread(file.write, chunk)
+            except aiohttp.ClientError as e:
+                raise HTTPException(status_code=502, detail=f"Fetching the source file failed: {e}")
+            written = partial.stat().st_size
+            if size and written != size:
+                raise HTTPException(
+                    status_code=502, detail=f"Source file is incomplete: {written} of {size} bytes"
+                )
+            os.replace(partial, target)
+            seconds = time.monotonic() - started
+            logger.info(f"Source fetched: {written / 1048576:.1f} MB in {seconds:.1f} s")
+            return target
 
+    # *************************************************************************
+    # Cleaning up
 
-def book_title(item):
-    metadata = (item.get("media") or {}).get("metadata") or {}
-    title = " ".join(str(metadata.get("title") or "").split())
-    return f'"{title}"' if title else ""
+    async def purge_loop(self):
+        while True:
+            try:
+                await self.purge()
+            except Exception:
+                logger.exception("Failed to purge the split cache")
+            await asyncio.sleep(max(10, min(300, self.cfg.cache_window_min * 60 / 4)))
 
+    async def purge(self):
+        self._locks = defaultdict(
+            asyncio.Lock, {path: lock for path, lock in self._locks.items() if lock.locked()}
+        )
+        busy = {path.relative_to(self.root).parts[0] for path in self._locks}
+        await asyncio.to_thread(self._purge, busy)
 
-def _metadata(audio_file):
-    metadata = audio_file.get("metadata")
-    return metadata if isinstance(metadata, dict) else {}
+    def _purge(self, busy):
+        """Remove books that weren't used lately, and the oldest above the size limit."""
+        if not self.root.exists():
+            return
+        folders = [(f.stat().st_mtime, f) for f in self.root.iterdir() if f.is_dir()]
+        total = 0
+        for used, folder in sorted(folders, reverse=True):
+            total += sum(f.stat().st_size for f in folder.rglob("*") if f.is_file())
+            age = time.time() - used
+            too_much = 0 < self.cfg.cache_max_gb * 1024**3 < total and age > _IN_USE_SEC
+            if folder.name not in busy and (too_much or age > self.cfg.cache_window_min * 60):
+                shutil.rmtree(folder, ignore_errors=True)
+                logger.info(f"Removed the cut files of a book not used for {age / 60:.0f} min")
 
-
-def _int(value):
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return int(value)
-    return 0
-
-
-def _dir_size(path):
-    total = 0
-    for dirpath, _, filenames in os.walk(path):
-        for name in filenames:
-            with contextlib.suppress(OSError):
-                total += os.path.getsize(os.path.join(dirpath, name))
-    return total
+    async def stop(self):
+        tasks = list(self._tasks.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)

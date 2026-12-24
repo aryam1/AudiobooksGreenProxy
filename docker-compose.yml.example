@@ -74,7 +74,7 @@ services:
       # - SPLIT_CHUNK_MB=25
       # Maximum number of files per book on the watch (0 - no limit)
       # - SPLIT_MAX_SEGMENTS=0
-      # Cut files are deleted this many minutes after a sync started
+      # Cut files are deleted when a book hasn't been used for this many minutes
       # - SPLIT_CACHE_WINDOW_MIN=60
       # Hard limit of the cache size
       # - SPLIT_CACHE_MAX_GB=20
@@ -83,7 +83,7 @@ services:
       # If the proxy runs next to Audiobookshelf, it can read the library
       # directly instead of downloading each source file. Mount the library
       # read-only (see volumes) and map the path Audiobookshelf uses to the
-      # path inside this container:
+      # path inside this container. Requires SERVER_ENDPOINT (see below):
       # - ABS_LIBRARY_PATH_MAP=/audiobooks:/abs-library
 
       # *****************************************************************************
