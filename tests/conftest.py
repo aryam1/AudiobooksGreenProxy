@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 import audiobookshelf.redused_api as abs_api
 import audiobookshelf.split_service as split_api
 import books_proxy
+from audiobookshelf import watch_log
 from audiobookshelf.split_config import SplitConfig
 from audiobookshelf.split_service import SplitService
 from tests.helpers import BOOK, CHAPTERS, DURATION, INO, ffmpeg, free_port
@@ -141,6 +142,11 @@ def fake_abs(m4b):
         check(authorization)
         return {"currentTime": 100.5, "lastUpdate": 1700000000000}
 
+    @abs_app.patch("/api/me/progress/batch/update")
+    async def save_progress(authorization: str = Header(None)):
+        check(authorization)
+        return Response("OK")
+
     @abs_app.get("/api/libraries")
     async def libraries(authorization: str = Header(None)):
         check(authorization)
@@ -165,6 +171,7 @@ def make_client(fake_abs, tmp_path, monkeypatch):
     """Proxy app talking to the fake ABS, with a fresh split service."""
     monkeypatch.setattr(abs_api, "sanitze_server_name", lambda server: fake_abs["url"])
     clients = []
+    watch_log._names.clear()
 
     def factory(**overrides):
         options = dict(

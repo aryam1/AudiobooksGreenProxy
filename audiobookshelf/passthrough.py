@@ -11,6 +11,7 @@ Any other path returns 404, so the proxy never exposes more of the
 Audiobookshelf API than the watch needs.
 """
 
+import functools
 import logging
 import os
 
@@ -20,6 +21,7 @@ from fastapi.responses import StreamingResponse
 
 import audiobookshelf.redused_api as abs_api
 import audiobookshelf.split_service as split_api
+from audiobookshelf import watch_log
 from audiobookshelf.chapter_split import is_segment_id
 
 logger = logging.getLogger(__name__)
@@ -159,10 +161,13 @@ async def download(
 @router.get("/api/items/{item_id}/cover")
 @router.get("/api/me/progress/{item_id}")
 async def pass_through(request: Request):
-    return await forward(request)
+    log = functools.partial(
+        watch_log.passed_through, request.url.path, await request.body()
+    )
+    return await forward(request, log=log)
 
 
-async def forward(request: Request, report=None):
+async def forward(request: Request, report=None, log=None):
     if settings.session is None:
         raise HTTPException(status_code=503, detail="Passthrough is not running")
     url = upstream_url() + request.url.path
@@ -190,7 +195,7 @@ async def forward(request: Request, report=None):
     if upstream.status not in (200, 206):
         report = None  # errors are in the access log
     response = StreamingResponse(
-        _stream(upstream, report), status_code=upstream.status
+        _stream(upstream, report, log), status_code=upstream.status
     )
     # The exact header bytes ABS sent, repeated ones (Set-Cookie) included.
     # Keeping Content-Length stops downloads from switching to chunked transfer.
@@ -202,15 +207,20 @@ async def forward(request: Request, report=None):
     return response
 
 
-async def _stream(upstream, report=None):
+async def _stream(upstream, report=None, log=None):
     sent = 0
+    body = b""  # only kept for the short answers that log looks into
     complete = False
     try:
         async for chunk in upstream.content.iter_chunked(_CHUNK):
             yield chunk
             sent += len(chunk)
+            if log is not None:
+                body += chunk
         complete = True
     finally:
         upstream.release()
         if report is not None:
             report(upstream.content_length or sent, sent, complete)
+        if log is not None and complete:
+            log(upstream.status, upstream.headers.get("Content-Encoding"), body)

@@ -11,7 +11,7 @@ import time
 from fastapi import HTTPException
 
 import audiobookshelf.redused_api as abs_api
-from audiobookshelf import chapter_split
+from audiobookshelf import chapter_split, watch_log
 from audiobookshelf.split_cache import Book, SplitCache, TrackedFileResponse, safe_name
 from audiobookshelf.split_config import SplitConfig
 
@@ -26,8 +26,8 @@ _MANY_FILES = 200
 _MEDIA_TYPES = {".m4a": "audio/mp4", ".mp3": "audio/mpeg"}
 
 
-# Routine requests of the watch. Downloads get a readable line of their own
-# (see log_transfer), the rest only matter when they fail.
+# Routine requests of the watch. When they succeed they get a readable line of
+# their own instead (see log_transfer and watch_log).
 _ROUTINE_REQUEST = re.compile(
     r"^/audiobookshelf/(split_file|login|playlists?|book|set_progress)(\?|$)"
     r"|^/login$"
@@ -140,6 +140,8 @@ class SplitService:
         """
         book = await self._get_book(server, book_id, token)
         layout = self._layout(book)
+        if prefetch:
+            watch_log.file_list(book_id, book.info["title"], len(layout))
         if prefetch and any(entry.is_segment for entry in layout):
             if len(layout) > _MANY_FILES:
                 logger.warning(
@@ -152,6 +154,9 @@ class SplitService:
             except HTTPException as e:
                 logger.warning(f"Unable to check download permission: {e.detail}")
         return book.item, layout
+
+    async def get_item(self, server, book_id, token):
+        return (await self._get_book(server, book_id, token)).item
 
     async def get_book(self, server, book_id, token, skip=0, limit=0):
         """Same answer as redused_api.get_book, with large files replaced by segments."""

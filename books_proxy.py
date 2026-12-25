@@ -55,6 +55,7 @@ else:
 import audiobookshelf.redused_api as abs
 import audiobookshelf.split_service as split_api
 import audiobookshelf.passthrough as passthrough
+from audiobookshelf import watch_log
 
 
 @asynccontextmanager
@@ -63,6 +64,7 @@ async def lifespan(app):
     await split_api.split_service.start()
     yield
     await split_api.split_service.stop()
+    watch_log.flush()
     await passthrough.stop()
 
 
@@ -92,7 +94,9 @@ def require_token(token):
 # *****************************************************************************
 @app.post("/audiobookshelf/login")
 async def audiobookshelf_login(data: abs.AudiobookshelfAithorizationData):
-    return await abs.login(data.server, data.login, data.password)
+    result = await abs.login(data.server, data.login, data.password)
+    watch_log.login(data.login)
+    return result
 
 
 # *****************************************************************************
@@ -107,7 +111,9 @@ async def proxy_audiobookshelf_playlists(
         description="Header Authorization: Bearer your_token_here",
     ),
 ):
-    return await abs.get_playlists(server, abs.clear_token(token))
+    result = await abs.get_playlists(server, abs.clear_token(token))
+    watch_log.playlists(len(result))
+    return result
 
 
 # *****************************************************************************
@@ -121,7 +127,9 @@ async def audiobookshelf_playlist(
         description="Header Authorization: Bearer your_token_here",
     ),
 ):
-    return await abs.get_playlist(server, playlist_id, abs.clear_token(token))
+    result = await abs.get_playlist(server, playlist_id, abs.clear_token(token))
+    watch_log.playlist(result)
+    return result
 
 
 # *****************************************************************************
@@ -144,7 +152,10 @@ async def audiobookshelf_book(
         return await split_api.split_service.get_book(
             server, book_id, require_token(token), skip, limit
         )
-    return await abs.get_book(server, book_id, abs.clear_token(token), skip, limit)
+    result = await abs.get_book(server, book_id, abs.clear_token(token), skip, limit)
+    if skip == 0:
+        watch_log.file_list(book_id, result["title"], result["total"])
+    return result
 
 
 # *****************************************************************************
@@ -172,7 +183,9 @@ async def audiobookshelf_cover(url: str):
 
 @app.post("/audiobookshelf/set_progress")
 async def set_progress(data: abs.AudiobookshelfProgress):
-    return await abs.set_progress(data)
+    result = await abs.set_progress(data)
+    await watch_log.progress_saved(data, split_api.split_service.get_item)
+    return result
 
 
 # *****************************************************************************

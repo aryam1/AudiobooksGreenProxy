@@ -105,14 +105,22 @@ New books are split automatically. Books already on the watch keep their files: 
 
 # Troubleshooting
 
-Each file the watch downloads gets one line in the log. Follow them with:
+Everything the watch does is logged: logins, playlists, file lists, downloads and progress. Follow it with:
 
 ```
-docker logs -f audiobooks_green_proxy 2>&1 | grep file
+docker logs -f audiobooks_green_proxy
+```
+
+A progress sync looks like this. If nothing appears, the watch didn't reach the proxy.
+
+```
+Progress checked for 3 books
+"Some Book" progress saved: 1:02:05 (45%)
 ```
 
 - **`Mapped source ... not found, downloading instead`**: check the library volume and `ABS_LIBRARY_PATH_MAP`. If the path in the message starts with `/app/`, the leading `/` is missing in the mapping.
 - **`aborted after ...` or `requested again`**: the connection dropped during a file. Keep the watch on its charger and close to the router.
+- **`401 Unauthorized` when pausing**: the login of the watch has expired. The app only logs in again during a sync, and Audiobookshelf logins last an hour. Create an API key in Audiobookshelf for the user of the watch, put it in **API token** in the app settings, and clear the login and password.
 - **The watch says the sync is complete, but the book isn't**: the app skips chapters that fail to download. Sync again; only the missing ones are downloaded.
 - **Error `-101` on the watch**: too many requests are queued on the watch itself. Restart the watch and sync again.
 - **Updating the container interrupts downloads**: wait until the watch has finished syncing.

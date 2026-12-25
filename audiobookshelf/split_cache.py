@@ -38,6 +38,11 @@ def safe_name(value):
     return str(value)
 
 
+def quoted(title):
+    """For the log."""
+    return '"' + " ".join(title.split()) + '"'
+
+
 @dataclass(frozen=True)
 class Book:
     """A book and what it takes to download its files from Audiobookshelf."""
@@ -59,8 +64,7 @@ class Book:
 
     @property
     def name(self):
-        """For the log."""
-        return '"' + " ".join(self.info["title"].split()) + '"'
+        return quoted(self.info["title"])
 
 
 class TrackedFileResponse(FileResponse):
