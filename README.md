@@ -8,7 +8,7 @@ This is a fork of [fabrikant/AudiobooksGreenProxy](https://github.com/fabrikant/
 - **Audiobookshelf passthrough**: splitting works with the unmodified watch app from the Connect IQ store.
 - **`SERVER_ENDPOINT`**: the proxy can reach Audiobookshelf over the local Docker network.
 
-Splitting and passthrough are off unless you enable them.
+All of this is meant for a proxy you host for yourself, and is off by default. **`PERSONAL_HOST=true` turns it all on.** Without it the proxy only handles small requests, as the original does, and can be shared by many users.
 
 # Quick start: splitting with the store app
 
@@ -36,10 +36,10 @@ services:
       - /path/to/audiobooks:/abs-library:ro
     environment:
       - LOG_LEVEL=info
+      # Turns on splitting, passthrough and the readable log
+      - PERSONAL_HOST=true
       # Audiobookshelf as seen from this container
       - SERVER_ENDPOINT=http://audiobookshelf:80
-      - SPLIT_ENABLED=true
-      - ABS_PASSTHROUGH=true
       # <library path inside the Audiobookshelf container>:<path inside this container>
       - ABS_LIBRARY_PATH_MAP=/audiobooks:/abs-library
       # Keep the cut files long enough for a slow sync
@@ -88,8 +88,10 @@ New books are split automatically. Books already on the watch keep their files: 
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `SPLIT_ENABLED` | `false` | Turns splitting on |
-| `ABS_PASSTHROUGH` | `false` | Lets the store app use splitting; requires `SERVER_ENDPOINT` |
+| `PERSONAL_HOST` | `false` | Turns on splitting, passthrough and the watch log; requires `SERVER_ENDPOINT` unless `ABS_PASSTHROUGH=false`. Each can still be set on its own |
+| `SPLIT_ENABLED` | same as `PERSONAL_HOST` | Turns splitting on |
+| `WATCH_LOG` | on if splitting or passthrough is | One readable line for everything the watch does, with user names, titles and positions. If off, the plain requests are logged instead |
+| `ABS_PASSTHROUGH` | same as `PERSONAL_HOST` | Lets the store app use splitting; requires `SERVER_ENDPOINT` |
 | `SPLIT_ALWAYS` | same as `ABS_PASSTHROUGH` | Split even if the watch app didn't ask for it |
 | `SPLIT_MIN_FILE_MB` | `100` | Files without chapters: split from this size |
 | `SPLIT_MIN_DURATION_MIN` | `90` | Files without chapters: split from this length |

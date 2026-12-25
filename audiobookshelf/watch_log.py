@@ -3,24 +3,43 @@
 These requests are hidden from the access log (see split_service), so without
 a line of their own a working sync would look like no sync at all. Failed
 requests stay in the access log.
+
+The lines name users, books and positions, so they are only on by default on a
+proxy with splitting or passthrough, which is somebody's own.
 """
 
 import asyncio
 import json
 import logging
+import os
 import re
 import zlib
 
 import audiobookshelf.redused_api as abs_api
 from audiobookshelf.split_cache import quoted
+from audiobookshelf.split_config import feature
 
 logger = logging.getLogger(__name__)
 
 # The watch asks for progress and covers book by book: one line for all
 _GROUP_SEC = 5
 
+enabled = False  # set at startup
 _names = {}  # of the books by id
 _groups = {}  # text -> (ids of the books, timer)
+
+
+def start():
+    global enabled
+    enabled = feature("WATCH_LOG")
+    if not os.getenv("WATCH_LOG"):
+        enabled = enabled or feature("SPLIT_ENABLED") or feature("ABS_PASSTHROUGH")
+    return enabled
+
+
+def _say(text):
+    if enabled:
+        logger.info(text)
 
 
 def _books(count):
@@ -48,7 +67,7 @@ def _flush(text):
     ids, timer = _groups.pop(text, (None, None))
     if ids:
         timer.cancel()
-        logger.info(f"{text} {_books(len(ids))}")
+        _say(f"{text} {_books(len(ids))}")
 
 
 def flush():
@@ -60,27 +79,29 @@ def flush():
 
 
 def login(user):
-    logger.info(f"Watch logged in as {quoted(user)}")
+    _say(f"Watch logged in as {quoted(user)}")
 
 
 def playlists(count):
-    logger.info(f"List of playlists sent: {count}")
+    _say(f"List of playlists sent: {count}")
 
 
 def playlist(books, name=None):
     """books: as returned by redused_api.get_book_info"""
     for book in books:
         remember(book["id"], book["title"])
-    logger.info(f"Playlist {quoted(name) + ' ' if name else ''}sent: {_books(len(books))}")
+    _say(f"Playlist {quoted(name) + ' ' if name else ''}sent: {_books(len(books))}")
 
 
 def file_list(book_id, title, count):
     remember(book_id, title)
-    logger.info(f"{_names[book_id]} file list sent: {count} file{'' if count == 1 else 's'}")
+    _say(f"{_names[book_id]} file list sent: {count} file{'' if count == 1 else 's'}")
 
 
 async def progress_saved(data, fetch_book):
     """data: AudiobookshelfProgress. fetch_book looks up books not seen yet."""
+    if not enabled:
+        return
     _flush(_CHECKED)
     for item in data.items:
         book_id = item.libraryItemId
@@ -90,7 +111,7 @@ async def progress_saved(data, fetch_book):
                 remember(book_id, info["title"])
             except Exception as e:
                 logger.debug(f"Unable to look up the book {book_id}: {e!r}")
-        logger.info(
+        _say(
             f"{_names.get(book_id, f'Book {book_id}')} progress saved: "
             f"{_position(item.currentTime)} ({item.progress:.0%})"
         )
@@ -102,6 +123,8 @@ _COVERS = "Covers sent for"
 
 def passed_through(path, request_body, status, encoding, body):
     """A request that Audiobookshelf answered through the passthrough."""
+    if not enabled:
+        return
     try:
         if match := re.fullmatch(r"/api/me/progress/([^/]+)", path):
             if status in (200, 404):  # 404: the book hasn't been started yet
@@ -123,5 +146,5 @@ def passed_through(path, request_body, status, encoding, body):
                 playlist([abs_api.get_book_info(i) for i in items], answer.get("name"))
     except Exception as e:
         # The watch has its answer, only the details for the log are missing
-        logger.info(f"{path} sent")
+        _say(f"{path} sent")
         logger.debug(f"Unable to read the answer to {path}: {e!r}")

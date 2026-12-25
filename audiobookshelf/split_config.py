@@ -39,9 +39,10 @@ class SplitConfig:
     @classmethod
     def from_env(cls):
         values = {f.name: _read(_VARIABLES[f.name], f.type, f.default) for f in fields(cls)}
+        values["enabled"] = feature("SPLIT_ENABLED")
         if not os.getenv("SPLIT_ALWAYS"):
             # The store app never sends split=1, so the passthrough implies it
-            values["always"] = _read("ABS_PASSTHROUGH", bool, False)
+            values["always"] = feature("ABS_PASSTHROUGH")
         if values["library_path_map"] and not os.getenv("SERVER_ENDPOINT"):
             # Anyone could name a server of their own that "contains" our files
             logger.error("ABS_LIBRARY_PATH_MAP is ignored: it requires SERVER_ENDPOINT")
@@ -51,7 +52,7 @@ class SplitConfig:
     def check_ffmpeg(self):
         if self.enabled and shutil.which(self.ffmpeg_path) is None:
             logger.error(
-                f"SPLIT_ENABLED is set but ffmpeg ({self.ffmpeg_path}) was not found. "
+                f"Splitting is turned on but ffmpeg ({self.ffmpeg_path}) was not found. "
                 "Splitting of large files is disabled."
             )
             return replace(self, enabled=False)
@@ -60,6 +61,11 @@ class SplitConfig:
 
 _VARIABLES = {f.name: f"SPLIT_{f.name.upper()}" for f in fields(SplitConfig)}
 _VARIABLES.update(ffmpeg_path="FFMPEG_PATH", library_path_map="ABS_LIBRARY_PATH_MAP")
+
+
+def feature(name):
+    """Is it turned on, by its own variable or else by PERSONAL_HOST?"""
+    return _read(name, bool, _read("PERSONAL_HOST", bool, False))
 
 
 def _read(name, kind, default):

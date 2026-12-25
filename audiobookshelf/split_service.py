@@ -87,7 +87,6 @@ class SplitService:
     async def start(self):
         if not self.cfg.enabled:
             return
-        quiet_access_log()
         self._purge_task = asyncio.create_task(self.cache.purge_loop())
         logger.info(
             f"Splitting of large files is enabled. Cache: {self.cfg.cache_dir}, "
@@ -201,6 +200,8 @@ class SplitService:
 
     async def whole_file_reporter(self, server, book_id, file_id, token):
         """log_transfer for a file that is passed through uncut."""
+        if not watch_log.enabled:
+            return None
         name, entry = "Book", None
         try:
             book = await self._get_book(server, book_id, token)
@@ -213,6 +214,8 @@ class SplitService:
 
     def _reporter(self, book_id, file_id, name, entry):
         """log_transfer, waiting for (size, sent, complete)"""
+        if not watch_log.enabled:
+            return lambda *_: None
         again = self._last_file.get(book_id) == file_id
         self._last_file[book_id] = file_id
         return functools.partial(log_transfer, name, entry, again)

@@ -8,8 +8,9 @@ import time
 import pytest
 
 import audiobookshelf.redused_api as abs_api
+from audiobookshelf import watch_log
 from audiobookshelf.split_cache import Book, SplitCache, TrackedFileResponse
-from audiobookshelf.split_config import SplitConfig
+from audiobookshelf.split_config import SplitConfig, feature
 from audiobookshelf.split_service import _hide_routine_requests
 from tests.helpers import BOOK, INO, probe, requires_ffmpeg, wait_for
 
@@ -348,3 +349,47 @@ def test_settings_from_the_environment(monkeypatch, caplog):
     # without a fixed server, callers could claim that any file is theirs
     monkeypatch.delenv("SERVER_ENDPOINT")
     assert SplitConfig.from_env().library_path_map == ()
+
+
+@pytest.mark.parametrize(
+    "env, splitting, passthrough, log",
+    [
+        ({}, False, False, False),
+        ({"PERSONAL_HOST": "true"}, True, True, True),
+        ({"PERSONAL_HOST": "true", "ABS_PASSTHROUGH": "false"}, True, False, True),
+        ({"PERSONAL_HOST": "true", "SPLIT_ENABLED": "false"}, False, True, True),
+        ({"PERSONAL_HOST": "true", "WATCH_LOG": "false"}, True, True, False),
+        ({"PERSONAL_HOST": "", "WATCH_LOG": ""}, False, False, False),
+        # setups from before PERSONAL_HOST
+        ({"SPLIT_ENABLED": "true", "ABS_PASSTHROUGH": "true"}, True, True, True),
+        ({"SPLIT_ENABLED": "true"}, True, False, True),
+        ({"WATCH_LOG": "true"}, False, False, True),
+    ],
+)
+def test_personal_host_turns_everything_on(monkeypatch, env, splitting, passthrough, log):
+    monkeypatch.setattr("shutil.which", lambda name: name)
+    monkeypatch.setattr(watch_log, "enabled", False)
+    for name in ("PERSONAL_HOST", "SPLIT_ENABLED", "SPLIT_ALWAYS", "ABS_PASSTHROUGH", "WATCH_LOG"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    cfg = SplitConfig.from_env()
+    assert (cfg.enabled, cfg.always) == (splitting, passthrough)
+    assert feature("ABS_PASSTHROUGH") is passthrough
+    assert watch_log.start() is log
+
+
+@pytest.mark.parametrize("log", [True, False])
+def test_requests_are_either_in_the_watch_log_or_the_access_log(
+    make_client, monkeypatch, caplog, log
+):
+    access = logging.getLogger("uvicorn.access")
+    monkeypatch.setattr(access, "filters", [])
+    monkeypatch.setenv("WATCH_LOG", str(log))
+    caplog.set_level("INFO", logger="audiobookshelf")
+    client, _ = make_client()
+    assert _list(client).status_code == 200
+    assert _segment(client, "77_0_12500").status_code == 200
+    assert bool(access.filters) is log
+    assert ("file list sent" in caplog.text) is log
+    assert (" file 1/3 " in caplog.text) is log

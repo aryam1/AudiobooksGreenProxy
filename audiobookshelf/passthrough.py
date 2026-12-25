@@ -23,6 +23,7 @@ import audiobookshelf.redused_api as abs_api
 import audiobookshelf.split_service as split_api
 from audiobookshelf import watch_log
 from audiobookshelf.chapter_split import is_segment_id
+from audiobookshelf.split_config import feature
 
 logger = logging.getLogger(__name__)
 
@@ -55,11 +56,7 @@ _DROP_RESPONSE_HEADERS = {
 
 class _Settings:
     def __init__(self):
-        self.enabled = os.getenv("ABS_PASSTHROUGH", "").strip().lower() in [
-            "true",
-            "1",
-            "yes",
-        ]
+        self.enabled = feature("ABS_PASSTHROUGH")
         self.session = None
 
 
@@ -77,10 +74,9 @@ async def start():
     if not os.getenv("SERVER_ENDPOINT"):
         # Without it every request would come back to this very proxy
         raise RuntimeError(
-            "ABS_PASSTHROUGH=true requires SERVER_ENDPOINT "
+            "PERSONAL_HOST and ABS_PASSTHROUGH require SERVER_ENDPOINT "
             "(the address of Audiobookshelf as seen from the proxy)"
         )
-    split_api.quiet_access_log()
     settings.session = aiohttp.ClientSession(
         # Pass compressed bodies through untouched, Content-Length stays valid
         auto_decompress=False,

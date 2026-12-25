@@ -53,6 +53,19 @@ services:
       # - SSL_PRIVATE_KEY_FILE=/app/data/privkey.pem
 
       # *****************************************************************************
+      # Optional. For a proxy you host for yourself: turns on SPLIT_ENABLED,
+      # ABS_PASSTHROUGH and WATCH_LOG (all described below). Requires
+      # SERVER_ENDPOINT. Any of the three can still be set to false.
+      # Don't use it on a proxy shared by several people's servers.
+      # - PERSONAL_HOST=true
+      # Audiobookshelf as seen from this container
+      # - SERVER_ENDPOINT=http://audiobookshelf:80
+      # One readable log line for everything the watch does, with user names, book
+      # titles and positions. Needs LOG_LEVEL=info. On by default with splitting
+      # or passthrough
+      # - WATCH_LOG=true
+
+      # *****************************************************************************
       # Optional. Splitting of large files into chapters.
       # The watch downloads a big single-file book (e.g. one .m4b) as one file per
       # chapter: faster seeking and more reliable downloads. Progress sync with
@@ -83,7 +96,7 @@ services:
       # If the proxy runs next to Audiobookshelf, it can read the library
       # directly instead of downloading each source file. Mount the library
       # read-only (see volumes) and map the path Audiobookshelf uses to the
-      # path inside this container. Requires SERVER_ENDPOINT (see below):
+      # path inside this container. Requires SERVER_ENDPOINT (see above):
       # - ABS_LIBRARY_PATH_MAP=/audiobooks:/abs-library
 
       # *****************************************************************************
@@ -93,6 +106,5 @@ services:
       # forwards only the requests the watch app makes to SERVER_ENDPOINT and
       # serves large files as chapters (SPLIT_ENABLED=true, implies SPLIT_ALWAYS).
       # - ABS_PASSTHROUGH=true
-      # Required with ABS_PASSTHROUGH: Audiobookshelf as seen from this container
-      # - SERVER_ENDPOINT=http://audiobookshelf:80
+      # Requires SERVER_ENDPOINT (see above)
     restart: unless-stopped

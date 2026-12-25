@@ -172,6 +172,7 @@ def make_client(fake_abs, tmp_path, monkeypatch):
     monkeypatch.setattr(abs_api, "sanitze_server_name", lambda server: fake_abs["url"])
     clients = []
     watch_log._names.clear()
+    monkeypatch.setenv("WATCH_LOG", "true")
 
     def factory(**overrides):
         options = dict(

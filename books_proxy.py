@@ -60,6 +60,8 @@ from audiobookshelf import watch_log
 
 @asynccontextmanager
 async def lifespan(app):
+    if watch_log.start():
+        split_api.quiet_access_log()
     await passthrough.start()
     await split_api.split_service.start()
     yield
